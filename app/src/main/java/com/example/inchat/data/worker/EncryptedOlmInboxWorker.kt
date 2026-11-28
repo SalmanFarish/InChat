@@ -564,7 +564,7 @@ class EncryptedOlmInboxWorker(
         fun cancelAll(context: Context) {
             val workManager = WorkManager.getInstance(context.applicationContext)
             workManager.cancelAllWorkByTag(WORK_TAG)
-            workManager.cancelAllWorkByTag("encrypted_olm_inbox_retry_wake")
+            workManager.cancelAllWorkByTag(EncryptedOlmInboxRetryWakeWorker.WORK_TAG)
         }
 
         private fun immediateWorkName(ownerUserId: String, recipientDeviceId: String) =
