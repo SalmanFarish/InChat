@@ -87,14 +87,7 @@ class EncryptedOlmInboxWorker(
             scheduledOwnerUserId = ownerUserId,
             authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
         )) {
-            EncryptedOlmAuthScopeDecision.WAIT_FOR_AUTH -> {
-                return scheduleRetryAndFinish(
-                    ownerUserId = ownerUserId,
-                    recipientDeviceId = recipientDeviceId,
-                    currentRetryAttempt = retryAttempt,
-                    wakeReceivedAtMillis = wakeReceivedAtMillis,
-                )
-            }
+            EncryptedOlmAuthScopeDecision.WAIT_FOR_AUTH -> return Result.success()
             EncryptedOlmAuthScopeDecision.RETIRE_STALE_SCOPE -> {
                 Log.i(TAG, "Retiring encrypted inbox polling after the signed-in account changed.")
                 cancel(applicationContext, ownerUserId, recipientDeviceId)
@@ -387,6 +380,8 @@ class EncryptedOlmInboxWorker(
                     context = applicationContext,
                     ownerUserId = ownerUserId,
                     recipientDeviceId = recipientDeviceId,
+                    wakeReceivedAtMillis = wakeReceivedAtMillis.takeIf { it > 0L },
+                    retryAttempt = retryAttempt,
                 )
                 Log.i(TAG, "Queued another encrypted inbox pass for untouched durable receipts.")
             } else if (handoffResult.failed == 0 && inboxReceiveFailure == null) {
