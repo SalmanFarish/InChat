@@ -142,6 +142,7 @@ internal class EncryptedOlmFcmWakeResolverWorker(
             }
             EncryptedOlmFcmWakeAuthDecision.RETIRE -> {
                 Log.i(TAG, "Retiring encrypted FCM wake because its account scope is no longer valid.")
+                cancelDeferredRetry(scheduledOwnerUserId, resolveOwnerFromAuth, wakeKind, expectedSenderDeviceId)
                 return Result.success()
             }
             EncryptedOlmFcmWakeAuthDecision.RESOLVED -> requireNotNull(authResolution.ownerUserId)
@@ -179,6 +180,7 @@ internal class EncryptedOlmFcmWakeResolverWorker(
         val latestAuthenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid
         if (latestAuthenticatedUserId != ownerUserId) {
             Log.i(TAG, "Retiring encrypted FCM wake after auth changed during device lookup.")
+            cancelDeferredRetry(scheduledOwnerUserId, resolveOwnerFromAuth, wakeKind, expectedSenderDeviceId)
             return Result.success()
         }
         if (!isValidEncryptedOlmFcmWakeScope(
@@ -190,6 +192,7 @@ internal class EncryptedOlmFcmWakeResolverWorker(
             )
         ) {
             Log.i(TAG, "Ignoring an encrypted acknowledgement wake addressed to another local device.")
+            cancelDeferredRetry(scheduledOwnerUserId, resolveOwnerFromAuth, wakeKind, expectedSenderDeviceId)
             return Result.success()
         }
 
@@ -208,13 +211,7 @@ internal class EncryptedOlmFcmWakeResolverWorker(
                         senderDeviceId = localDeviceId,
                     )
             }
-            EncryptedOlmFcmWakeRetryWorker.cancel(
-                context = applicationContext,
-                ownerUserId = scheduledOwnerUserId,
-                resolveOwnerFromAuth = resolveOwnerFromAuth,
-                wakeKind = wakeKind,
-                expectedSenderDeviceId = expectedSenderDeviceId,
-            )
+            cancelDeferredRetry(scheduledOwnerUserId, resolveOwnerFromAuth, wakeKind, expectedSenderDeviceId)
             Result.success()
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -230,6 +227,30 @@ internal class EncryptedOlmFcmWakeResolverWorker(
                 failure = error,
             )
         }
+    }
+
+    private fun cancelDeferredRetry(
+        scheduledOwnerUserId: String?,
+        resolveOwnerFromAuth: Boolean,
+        wakeKind: EncryptedOlmFcmWakeKind,
+        expectedSenderDeviceId: String?,
+    ) {
+        EncryptedOlmFcmWakeRetryWorker.cancel(
+            context = applicationContext,
+            ownerUserId = scheduledOwnerUserId,
+            resolveOwnerFromAuth = resolveOwnerFromAuth,
+            wakeKind = wakeKind,
+            expectedSenderDeviceId = expectedSenderDeviceId,
+        )
+        // Account-scoped and auth-restored callbacks can race. Both wake the same
+        // durable mailbox/outbox, so retire the equivalent timer in the other scope.
+        EncryptedOlmFcmWakeRetryWorker.cancel(
+            context = applicationContext,
+            ownerUserId = if (resolveOwnerFromAuth) FirebaseAuth.getInstance().currentUser?.uid else null,
+            resolveOwnerFromAuth = !resolveOwnerFromAuth,
+            wakeKind = wakeKind,
+            expectedSenderDeviceId = expectedSenderDeviceId,
+        )
     }
 
     private fun scheduleRetryAndFinish(
