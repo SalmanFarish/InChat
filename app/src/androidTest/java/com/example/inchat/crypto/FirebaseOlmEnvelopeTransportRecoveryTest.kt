@@ -86,6 +86,26 @@ class FirebaseOlmEnvelopeTransportRecoveryTest {
     }
 
     @Test
+    fun inboxPreservesRelayOrderWhenDeliveryIdsSortInTheOppositeOrder() = runBlocking {
+        val store = FakeRelayStore()
+        val first = inboxItem().copy(
+            deliveryId = "f".repeat(64),
+            messageId = "first-in-mailbox",
+        )
+        val second = inboxItem().copy(
+            deliveryId = "0".repeat(64),
+            messageId = "second-in-mailbox",
+        )
+        store.seedInbox(first)
+        store.seedInbox(second)
+
+        val received = transport(store, user = { "bob" })
+            .readMyDeviceInbox("recipient-device")
+
+        assertEquals(listOf("first-in-mailbox", "second-in-mailbox"), received.map { it.messageId })
+    }
+
+    @Test
     fun directUploadCarriesTheAuthenticatedPeerAndConversationScope() = runBlocking {
         val store = FakeRelayStore()
         val delivery = queuedDelivery()
