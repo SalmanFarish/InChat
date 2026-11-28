@@ -17,6 +17,37 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
+ * Preserves the HTTP status and body so callers can distinguish an active
+ * Cloudflare idempotency lease from a genuine server failure.
+ */
+internal class CloudflareNotificationHttpException(
+    val statusCode: Int,
+    val responseBody: String,
+) : IllegalStateException(
+    "Cloudflare notification request failed ($statusCode): ${responseBody.take(240)}",
+)
+
+/**
+ * Returns a short, lease-aware retry delay only for Cloudflare's exact
+ * active-dispatch response. Other 503s remain ordinary retryable failures.
+ *
+ * The current Worker lease is 30 seconds. The 1-second margin lets its
+ * compare-and-set receipt transition settle before retrying.
+ */
+internal fun activeEncryptedPushLeaseRetryDelayMillis(error: Throwable): Long? {
+    val httpError = error as? CloudflareNotificationHttpException ?: return null
+    if (httpError.statusCode != 503 ||
+        !httpError.responseBody.contains("This encrypted push is already being processed.")
+    ) {
+        return null
+    }
+
+    return DEFAULT_ACTIVE_PUSH_LEASE_RETRY_DELAY_MILLIS
+}
+
+internal const val DEFAULT_ACTIVE_PUSH_LEASE_RETRY_DELAY_MILLIS = 31_000L
+
+/**
  * Calls the Cloudflare Worker for trusted notification delivery and
  * server-managed FCM group topic subscriptions.
  *
@@ -677,9 +708,9 @@ class CloudflareNotificationRepository {
             )?.bufferedReader()?.use { it.readText() }.orEmpty()
 
             if (responseCode !in 200..299) {
-                throw IllegalStateException(
-                    "Cloudflare notification request failed ($responseCode): " +
-                        responseText.take(240)
+                throw CloudflareNotificationHttpException(
+                    statusCode = responseCode,
+                    responseBody = responseText,
                 )
             }
 

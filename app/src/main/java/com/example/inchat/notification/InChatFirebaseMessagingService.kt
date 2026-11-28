@@ -265,6 +265,7 @@ class InChatFirebaseMessagingService :
                     context = applicationContext,
                     ownerUserId = uid,
                     expectedSenderDeviceId = expectedDeviceId,
+                    wakeReceivedAtMillis = receivedAtMillis,
                 )
             }
         }.onFailure { error ->

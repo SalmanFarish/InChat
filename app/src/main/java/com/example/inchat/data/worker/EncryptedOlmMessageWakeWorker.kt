@@ -16,8 +16,10 @@ import androidx.work.workDataOf
 import com.example.inchat.crypto.DeviceIdentityRepository
 import com.example.inchat.crypto.OlmAuthenticatedMessagePayloadCodec
 import com.example.inchat.data.repository.CloudflareNotificationRepository
+import com.example.inchat.data.repository.activeEncryptedPushLeaseRetryDelayMillis
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import java.util.concurrent.TimeUnit
 
 /**
@@ -129,37 +131,65 @@ class EncryptedOlmMessageWakeWorker(
         }
 
         return try {
-            val dispatchStartedAt = SystemClock.elapsedRealtime()
             val notifications = CloudflareNotificationRepository()
-            val dispatch = if (groupId != null) {
-                notifications.notifyEncryptedGroupDelivery(
-                    senderUserId = ownerUserId,
-                    groupId = groupId,
-                    membershipEpoch = membershipEpoch,
-                    recipientUserId = recipientUserId,
-                    deliveryId = deliveryId,
-                    messageId = messageId,
-                    senderDeviceId = senderDeviceId,
-                    recipientDeviceId = recipientDeviceId,
+            var activeLeaseRetryCount = 0
+            var dispatchResult: kotlin.Result<Unit>? = null
+            while (dispatchResult == null) {
+                val dispatchAttemptStartedAt = SystemClock.elapsedRealtime()
+                val attempt = if (groupId != null) {
+                    notifications.notifyEncryptedGroupDelivery(
+                        senderUserId = ownerUserId,
+                        groupId = groupId,
+                        membershipEpoch = membershipEpoch,
+                        recipientUserId = recipientUserId,
+                        deliveryId = deliveryId,
+                        messageId = messageId,
+                        senderDeviceId = senderDeviceId,
+                        recipientDeviceId = recipientDeviceId,
+                    )
+                } else {
+                    notifications.notifyEncryptedDelivery(
+                        senderUserId = ownerUserId,
+                        chatId = conversationId,
+                        recipientUserId = recipientUserId,
+                        deliveryId = deliveryId,
+                        messageId = messageId,
+                        senderDeviceId = senderDeviceId,
+                        recipientDeviceId = recipientDeviceId,
+                    )
+                }
+
+                val attemptFailure = attempt.exceptionOrNull()
+                Log.i(
+                    TAG,
+                    "Encrypted FCM dispatch attempt duration ms=" +
+                        (SystemClock.elapsedRealtime() - dispatchAttemptStartedAt).coerceAtLeast(0L) +
+                        ", accepted=" + (attemptFailure == null) +
+                        ", activeLeaseRetries=" + activeLeaseRetryCount,
                 )
-            } else {
-                notifications.notifyEncryptedDelivery(
-                    senderUserId = ownerUserId,
-                    chatId = conversationId,
-                    recipientUserId = recipientUserId,
-                    deliveryId = deliveryId,
-                    messageId = messageId,
-                    senderDeviceId = senderDeviceId,
-                    recipientDeviceId = recipientDeviceId,
+
+                val leaseRetryDelayMillis = attemptFailure?.let(
+                    ::activeEncryptedPushLeaseRetryDelayMillis,
                 )
+                if (leaseRetryDelayMillis == null ||
+                    activeLeaseRetryCount >= MAX_ACTIVE_PUSH_LEASE_RETRIES
+                ) {
+                    dispatchResult = attempt
+                } else {
+                    activeLeaseRetryCount++
+                    Log.w(
+                        TAG,
+                        "Cloudflare is already dispatching this encrypted delivery; retrying after " +
+                            "${leaseRetryDelayMillis}ms " +
+                            "($activeLeaseRetryCount/$MAX_ACTIVE_PUSH_LEASE_RETRIES).",
+                        attemptFailure,
+                    )
+                    // Retry the same idempotent delivery after the 30-second server
+                    // lease expires, instead of entering minutes of WorkManager backoff.
+                    delay(leaseRetryDelayMillis)
+                }
             }
-            val failure = dispatch.exceptionOrNull()
-            Log.i(
-                TAG,
-                "Encrypted FCM dispatch duration ms=" +
-                    (SystemClock.elapsedRealtime() - dispatchStartedAt).coerceAtLeast(0L) +
-                    ", accepted=" + (failure == null),
-            )
+            val failure = requireNotNull(dispatchResult).exceptionOrNull()
             when {
                 failure == null -> Result.success()
                 notifications.isRetryableNotificationFailure(failure) -> {
@@ -189,6 +219,7 @@ class EncryptedOlmMessageWakeWorker(
     companion object {
         private const val TAG = "EncryptedOlmMessageWake"
         private const val MAX_WAKE_ATTEMPTS = 8
+        private const val MAX_ACTIVE_PUSH_LEASE_RETRIES = 2
         private const val KEY_OWNER_USER_ID = "owner_user_id"
         private const val KEY_SENDER_DEVICE_ID = "sender_device_id"
         private const val KEY_RECIPIENT_USER_ID = "recipient_user_id"
