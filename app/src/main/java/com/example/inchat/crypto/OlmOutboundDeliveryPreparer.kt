@@ -11,9 +11,9 @@ internal data class PreparedOlmDelivery(
 /**
  * Coordinates the first outbound Olm message to one device.
  *
- * It reads the signed public directory, atomically claims one published OTK when
- * available, and falls back to the signed fallback key only when every OTK is
- * already claimed. No plaintext or private key is written to Firebase.
+ * It uses a small, deterministic sample of the signed public directory, atomically
+ * claims an available OTK, and uses the signed reusable fallback key when the
+ * bounded sample is unavailable. No plaintext or private key is written to Firebase.
  *
  * This prepares one authenticated per-device ciphertext envelope. The live
  * direct-message coordinator commits the complete prepared fan-out to the
@@ -25,7 +25,7 @@ internal data class PreparedOlmDelivery(
  * A small deterministic sample preserves OTK use when available; the signed
  * fallback key is the protocol-supported path when sampled keys are already claimed.
  */
-internal const val MAX_ONE_TIME_PREKEY_CLAIM_ATTEMPTS = 2
+internal const val MAX_ONE_TIME_PREKEY_CLAIM_ATTEMPTS = 3
 
 internal fun selectOneTimePrekeyClaimCandidates(
     oneTimeKeys: List<SignedOlmPreKey>,
