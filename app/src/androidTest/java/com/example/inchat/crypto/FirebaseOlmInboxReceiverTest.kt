@@ -18,6 +18,59 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class FirebaseOlmInboxReceiverTest {
     @Test
+    fun pendingRatchetReceiptsKeepMailboxOrderAcrossRetryAttempts() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "olm-inbox-pending-order-test.db"
+        context.deleteDatabase(name)
+        val db = Room.databaseBuilder(context, LocalChatDatabase::class.java, name)
+            .allowMainThreadQueries().build()
+        try {
+            val dao = db.olmInboundReceiptDao()
+            val envelope = envelope(1)
+            dao.insertIfAbsent(
+                OlmInboundReceiptEntity(
+                    receiptId = "a".repeat(64),
+                    recipientUserId = "recipient",
+                    senderUserId = "alice",
+                    senderDeviceId = "sender-device",
+                    messageId = "first",
+                    recipientDeviceId = "receiver-device",
+                    envelope = envelope,
+                    envelopeSha256 = "1".repeat(64),
+                    status = OlmInboundReceiptStatus.PENDING.name,
+                    receivedAtMillis = 100L,
+                    processedAtMillis = null,
+                    lastAttemptAtMillis = 9_000L,
+                ),
+            )
+            dao.insertIfAbsent(
+                OlmInboundReceiptEntity(
+                    receiptId = "b".repeat(64),
+                    recipientUserId = "recipient",
+                    senderUserId = "alice",
+                    senderDeviceId = "sender-device",
+                    messageId = "second",
+                    recipientDeviceId = "receiver-device",
+                    envelope = envelope,
+                    envelopeSha256 = "2".repeat(64),
+                    status = OlmInboundReceiptStatus.PENDING.name,
+                    receivedAtMillis = 200L,
+                    processedAtMillis = null,
+                    lastAttemptAtMillis = null,
+                ),
+            )
+
+            assertEquals(
+                listOf("first", "second"),
+                dao.getPending("recipient", 10).map { it.messageId },
+            )
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
     fun storesCiphertextBeforeRemovingRemoteDelivery() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val name = "olm-inbox-receiver-test.db"
