@@ -56,7 +56,7 @@ class PartitionedOlmEnvelopeTransportTest {
 
         val items = transport.readMyDeviceInbox("recipient-device")
         assertEquals(
-            listOf("legacy-direct", "legacy-group", "migrated-group"),
+            listOf("migrated-group", "legacy-group", "legacy-direct"),
             items.map { it.deliveryId },
         )
         val migrated = items.single { it.deliveryId == "migrated-group" }
@@ -73,6 +73,37 @@ class PartitionedOlmEnvelopeTransportTest {
         assertEquals(listOf("group-ack"), cloudflare.ackDeletes)
         assertTrue(firebase.acknowledgementsCreated.isEmpty())
         assertTrue(firebase.inboxDeletes.isEmpty())
+    }
+
+    @Test
+    fun inboxMergePreservesEachRelayFifoInsteadOfSortingByDeliveryId() = runBlocking {
+        val firebase = RecordingRelay(
+            inbox = listOf(directInbox("f".repeat(64)), directInbox("1".repeat(64))),
+        )
+        val cloudflare = RecordingRelay(
+            inbox = listOf(directInbox("e".repeat(64)), directInbox("0".repeat(64))),
+        )
+        val transport = PartitionedOlmEnvelopeTransport(
+            firebase = firebase,
+            cloudflare = cloudflare,
+            cloudflareDirectEnabled = true,
+        )
+
+        val items = transport.readMyDeviceInbox("recipient-device")
+
+        assertEquals(
+            listOf("e".repeat(64), "0".repeat(64), "f".repeat(64), "1".repeat(64)),
+            items.map { it.deliveryId },
+        )
+        assertEquals(
+            listOf(
+                OlmRelayOrigin.CLOUDFLARE,
+                OlmRelayOrigin.CLOUDFLARE,
+                OlmRelayOrigin.FIREBASE,
+                OlmRelayOrigin.FIREBASE,
+            ),
+            items.map { it.relayOrigin },
+        )
     }
 
     @Test
@@ -113,7 +144,7 @@ class PartitionedOlmEnvelopeTransportTest {
 
         val items = transport.readMyDeviceInbox("recipient-device")
 
-        assertEquals(listOf("legacy-direct", "legacy-group", "new-direct"), items.map { it.deliveryId })
+        assertEquals(listOf("new-direct", "legacy-direct", "legacy-group"), items.map { it.deliveryId })
         assertEquals(
             listOf(OlmRelayOrigin.FIREBASE, OlmRelayOrigin.FIREBASE, OlmRelayOrigin.CLOUDFLARE),
             items.map { it.relayOrigin },
