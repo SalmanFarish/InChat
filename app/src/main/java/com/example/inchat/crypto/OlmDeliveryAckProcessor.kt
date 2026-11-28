@@ -22,15 +22,17 @@ internal class OlmDeliveryAckProcessor(
     private val senderUserId: String,
     private val senderDeviceId: String,
     private val recordAcknowledgement: suspend (OlmDeliveryAcknowledgement, Long) -> Unit,
+    private val onDeliveryAcknowledged: suspend (QueuedOlmDeviceDelivery, OlmRelayOrigin) -> Unit = { _, _ -> },
     private val clock: () -> Long = System::currentTimeMillis,
 ) {
     suspend fun processPending(): OlmDeliveryAckProcessingResult = PROCESSOR_MUTEX.withLock {
         val acknowledgements = transport.readMyDeliveryAcknowledgements(senderDeviceId)
         suspend fun reconcile(acknowledgement: OlmDeliveryAcknowledgement): AckOutcome {
             return try {
+                val matchingDelivery = queue.findMatchingDelivery(acknowledgement)
                 if (acknowledgement.senderUserId != senderUserId ||
                     acknowledgement.senderDeviceId != senderDeviceId ||
-                    !queue.hasMatchingDelivery(acknowledgement)
+                    matchingDelivery == null
                 ) {
                     AckOutcome(unmatched = true)
                 } else {
@@ -39,6 +41,7 @@ internal class OlmDeliveryAckProcessor(
                     // remote ACK delete -> durable Room receipt -> exact outbox row delete.
                     transport.removeMyDeliveryAcknowledgement(senderDeviceId, acknowledgement)
                     recordAcknowledgement(acknowledgement, clock().coerceAtLeast(0L))
+                    onDeliveryAcknowledged(matchingDelivery, acknowledgement.relayOrigin)
                     if (queue.removeAcknowledgedDelivery(acknowledgement)) {
                         AckOutcome(removed = true)
                     } else {
