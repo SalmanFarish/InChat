@@ -324,7 +324,6 @@ internal class FirebaseOlmEnvelopeTransport(
         val records = relayStore.readInbox(uid, deviceId)
         requireAuthenticatedUserId(uid)
         return records.mapNotNull { parseInboxItem(it, deviceId) }
-            .sortedBy { it.deliveryId }
     }
 
     /**
