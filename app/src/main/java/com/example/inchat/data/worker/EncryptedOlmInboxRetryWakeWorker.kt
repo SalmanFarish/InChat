@@ -114,7 +114,7 @@ internal class EncryptedOlmInboxRetryWakeWorker(
 /** Capped exponential recovery delay for remote inbox and durable receipt failures. */
 internal fun encryptedOlmInboxRetryDelayMillis(attempt: Int): Long {
     val exponent = (attempt.coerceAtLeast(1) - 1).coerceAtMost(5)
-    return (10_000L shl exponent).coerceAtMost(MAX_INBOX_RETRY_DELAY_MILLIS)
+    return (10_000L * (1L shl exponent)).coerceAtMost(MAX_INBOX_RETRY_DELAY_MILLIS)
 }
 
 internal const val MAX_INBOX_RETRY_DELAY_MILLIS = 300_000L
