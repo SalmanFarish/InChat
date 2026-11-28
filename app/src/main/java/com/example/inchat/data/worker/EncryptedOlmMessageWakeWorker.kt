@@ -19,7 +19,6 @@ import com.example.inchat.data.repository.CloudflareNotificationRepository
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
-import com.example.inchat.data.repository.activeEncryptedPushLeaseRetryDelayMillis
 import java.util.concurrent.TimeUnit
 
 /**
@@ -188,6 +187,7 @@ class EncryptedOlmMessageWakeWorker(
                 // lease expires, instead of entering minutes of WorkManager backoff.
                 delay(leaseRetryDelayMillis)
             }
+            val failure = dispatch.exceptionOrNull()
             when {
                 failure == null -> Result.success()
                 notifications.isRetryableNotificationFailure(failure) -> {
