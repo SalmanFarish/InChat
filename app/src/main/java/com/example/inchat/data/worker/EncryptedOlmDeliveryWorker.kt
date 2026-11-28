@@ -274,6 +274,64 @@ class EncryptedOlmDeliveryWorker(
                     // callback to retry if WorkManager enqueue throws.
                     acknowledgementFollowUp.scheduleOnce()
                 },
+                onDeliveryAcknowledged = { delivery, relayOrigin ->
+                    // Only a first-use direct prekey receipt can unlock session
+                    // reuse. Group key distributions/messages keep their Megolm/Olm
+                    // lifecycle, and cross-relay duplicates cannot establish one FIFO.
+                    if (
+                        delivery.groupId == null &&
+                        delivery.membershipEpoch == null &&
+                        delivery.recipientUserId != ownerUserId &&
+                        relayOrigin != com.example.inchat.crypto.OlmRelayOrigin.BOTH
+                    ) {
+                        try {
+                            check(FirebaseAuth.getInstance().currentUser?.uid == ownerUserId) {
+                                "Authenticated account changed before direct-session confirmation"
+                            }
+                            val envelope = com.example.inchat.crypto.EncryptedOlmEnvelopeCodec.decode(
+                                delivery.envelope,
+                            )
+                            val isInitialPreKey = envelope.ciphertext.firstOrNull()
+                                ?.toInt()?.and(0xff) == 0
+                            if (
+                                isInitialPreKey &&
+                                envelope.senderDeviceId == senderDeviceId &&
+                                envelope.recipientDeviceId == delivery.recipientDeviceId
+                            ) {
+                                val remoteDevice = DeviceKeyDirectoryRepository()
+                                    .getUserDevices(delivery.recipientUserId)
+                                    .firstOrNull { it.deviceId == delivery.recipientDeviceId }
+                                check(FirebaseAuth.getInstance().currentUser?.uid == ownerUserId) {
+                                    "Authenticated account changed while confirming a direct session"
+                                }
+                                if (
+                                    remoteDevice != null &&
+                                    trustRepository.isTrustedForMessaging(
+                                        peerUserId = delivery.recipientUserId,
+                                        peerDeviceId = remoteDevice.deviceId,
+                                        peerEd25519IdentityKey = remoteDevice.ed25519IdentityKey,
+                                    )
+                                ) {
+                                    OlmSessionRepository(applicationContext).confirmOutboundSessionRelay(
+                                        remoteDevice = remoteDevice,
+                                        sessionId = envelope.sessionId,
+                                        relayOrigin = relayOrigin,
+                                    )
+                                }
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (confirmationError: Exception) {
+                            // Session reuse is an optimization. A failed confirmation
+                            // leaves the old safe prekey-handshake behavior in place.
+                            Log.w(
+                                TAG,
+                                "Direct Olm session remains unconfirmed; the next message will establish a fresh session.",
+                                confirmationError,
+                            )
+                        }
+                    }
+                },
                 syncEncryptedDirectPreview = { delivery ->
                     if (delivery.groupId == null && delivery.recipientUserId != ownerUserId) {
                         EncryptedOlmMessagePreviewWorker.schedule(
