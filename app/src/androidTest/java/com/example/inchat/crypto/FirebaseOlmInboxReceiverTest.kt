@@ -18,7 +18,7 @@ import java.util.concurrent.atomic.AtomicInteger
 
 class FirebaseOlmInboxReceiverTest {
     @Test
-    fun pendingRatchetReceiptsKeepMailboxOrderAcrossRetryAttempts() = runBlocking {
+    fun unattemptedRatchetReceiptsStayAheadOfPreviouslyAttemptedRows() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val name = "olm-inbox-pending-order-test.db"
         context.deleteDatabase(name)
@@ -61,7 +61,7 @@ class FirebaseOlmInboxReceiverTest {
             )
 
             assertEquals(
-                listOf("first", "second"),
+                listOf("second", "first"),
                 dao.getPending("recipient", 10).map { it.messageId },
             )
         } finally {
