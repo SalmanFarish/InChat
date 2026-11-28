@@ -142,8 +142,14 @@ internal interface OlmOutboundKeyDirectory {
 internal interface OlmOutboundSessionRepository {
     val localDeviceId: String
 
-    /** Return only a session already confirmed by a message from this exact device identity. */
+    /** Legacy/group lookup; direct messaging uses the relay-confirmed lookup below. */
     fun findEstablishedOutboundSession(remoteDevice: PublicDeviceKeyBundle): String? = null
+
+    /** Must match both the verified peer identity and the active mailbox FIFO. */
+    fun findRelayConfirmedOutboundSession(
+        remoteDevice: PublicDeviceKeyBundle,
+        relayOrigin: OlmRelayOrigin,
+    ): String? = findEstablishedOutboundSession(remoteDevice)
 
     fun createOutboundSession(remoteDevice: PublicDeviceKeyBundle, remotePreKey: SignedOlmPreKey): String
     fun encryptAuthenticatedEnvelope(sessionId: String, payload: OlmAuthenticatedMessagePayload): String
@@ -153,6 +159,7 @@ internal class OlmOutboundDeliveryPreparer(
     private val directory: OlmOutboundKeyDirectory,
     private val sessions: OlmOutboundSessionRepository,
     private val trustVerifier: OlmDeviceTrustVerifier,
+    private val expectedRelayOrigin: OlmRelayOrigin = OlmRelayOrigin.FIREBASE,
 ) : OlmFirstMessagePreparer {
     /** Prepare an initial prekey envelope for exactly one target device. */
     override suspend fun prepareFirstMessage(
@@ -188,11 +195,14 @@ internal class OlmOutboundDeliveryPreparer(
             "Recipient device identity changed. Encrypted delivery is blocked to protect this conversation"
         }
 
-        // Reuse only a session that has received a message from this exact
-        // signed device identity. An unconfirmed first-send session is not reused:
-        // until its peer reply arrives, every new message gets an independent
-        // pre-key handshake and remains independently decryptable on arrival.
-        val establishedSessionId = sessions.findEstablishedOutboundSession(remoteDevice)
+        // A direct session is reusable only after the recipient's durable
+        // ciphertext-receipt ACK has been reconciled and the session is bound to
+        // the same relay FIFO. Unmarked legacy sessions take one fresh handshake;
+        // they are never silently moved between independently ordered mailboxes.
+        val establishedSessionId = sessions.findRelayConfirmedOutboundSession(
+            remoteDevice = remoteDevice,
+            relayOrigin = expectedRelayOrigin,
+        )
         val sessionId = establishedSessionId ?: run {
             val claimScope = OlmPreKeyClaimScope.direct(
                 conversationId = payload.conversationId,
