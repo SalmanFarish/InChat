@@ -109,6 +109,8 @@ internal class EncryptedOlmFcmWakeResolverWorker(
         val resolveOwnerFromAuth = inputData.getBoolean(KEY_RESOLVE_OWNER_FROM_AUTH, false)
         val wakeKind = EncryptedOlmFcmWakeKind.from(inputData.getString(KEY_WAKE_KIND).orEmpty())
         val expectedSenderDeviceId = inputData.getString(KEY_EXPECTED_DEVICE_ID)
+        val retryAttempt = inputData.getInt(KEY_RETRY_ATTEMPT, 0).coerceAtLeast(0)
+        val wakeReceivedAtMillis = inputData.getLong(KEY_WAKE_RECEIVED_AT, 0L)
 
         if ((!resolveOwnerFromAuth && scheduledOwnerUserId?.matches(USER_ID_PATTERN) != true) ||
             (resolveOwnerFromAuth && !scheduledOwnerUserId.isNullOrBlank()) ||
@@ -128,8 +130,15 @@ internal class EncryptedOlmFcmWakeResolverWorker(
         )
         val ownerUserId = when (authResolution.decision) {
             EncryptedOlmFcmWakeAuthDecision.WAIT_FOR_AUTH -> {
-                Log.i(TAG, "Keeping encrypted FCM wake durable until Firebase auth is restored.")
-                return Result.retry()
+                Log.i(TAG, "Deferring encrypted FCM wake until Firebase auth is restored.")
+                return scheduleRetryAndFinish(
+                    scheduledOwnerUserId = scheduledOwnerUserId,
+                    resolveOwnerFromAuth = resolveOwnerFromAuth,
+                    wakeKind = wakeKind,
+                    expectedSenderDeviceId = expectedSenderDeviceId,
+                    wakeReceivedAtMillis = wakeReceivedAtMillis,
+                    currentRetryAttempt = retryAttempt,
+                )
             }
             EncryptedOlmFcmWakeAuthDecision.RETIRE -> {
                 Log.i(TAG, "Retiring encrypted FCM wake because its account scope is no longer valid.")
@@ -153,10 +162,18 @@ internal class EncryptedOlmFcmWakeResolverWorker(
         ) {
             Log.w(
                 TAG,
-                "Encrypted FCM wake is waiting for the existing local device identity.",
+                "Deferring encrypted FCM wake until the existing local device identity is available.",
                 deviceLookup.exceptionOrNull(),
             )
-            return Result.retry()
+            return scheduleRetryAndFinish(
+                scheduledOwnerUserId = scheduledOwnerUserId,
+                resolveOwnerFromAuth = resolveOwnerFromAuth,
+                wakeKind = wakeKind,
+                expectedSenderDeviceId = expectedSenderDeviceId,
+                wakeReceivedAtMillis = wakeReceivedAtMillis,
+                currentRetryAttempt = retryAttempt,
+                failure = deviceLookup.exceptionOrNull(),
+            )
         }
 
         val latestAuthenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid
@@ -182,7 +199,7 @@ internal class EncryptedOlmFcmWakeResolverWorker(
                     context = applicationContext,
                     ownerUserId = ownerUserId,
                     recipientDeviceId = localDeviceId,
-                    wakeReceivedAtMillis = inputData.getLong(KEY_WAKE_RECEIVED_AT, 0L).takeIf { it > 0L },
+                    wakeReceivedAtMillis = wakeReceivedAtMillis.takeIf { it > 0L },
                 )
                 EncryptedOlmFcmWakeKind.ACKNOWLEDGEMENT ->
                     EncryptedOlmDeliveryWorker.scheduleRecoveryAfterTrustChange(
@@ -191,11 +208,63 @@ internal class EncryptedOlmFcmWakeResolverWorker(
                         senderDeviceId = localDeviceId,
                     )
             }
+            EncryptedOlmFcmWakeRetryWorker.cancel(
+                context = applicationContext,
+                ownerUserId = scheduledOwnerUserId,
+                resolveOwnerFromAuth = resolveOwnerFromAuth,
+                wakeKind = wakeKind,
+                expectedSenderDeviceId = expectedSenderDeviceId,
+            )
             Result.success()
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
             Log.w(TAG, "Could not hand off the encrypted FCM wake to its durable pipeline.", error)
+            scheduleRetryAndFinish(
+                scheduledOwnerUserId = scheduledOwnerUserId,
+                resolveOwnerFromAuth = resolveOwnerFromAuth,
+                wakeKind = wakeKind,
+                expectedSenderDeviceId = expectedSenderDeviceId,
+                wakeReceivedAtMillis = wakeReceivedAtMillis,
+                currentRetryAttempt = retryAttempt,
+                failure = error,
+            )
+        }
+    }
+
+    private fun scheduleRetryAndFinish(
+        scheduledOwnerUserId: String?,
+        resolveOwnerFromAuth: Boolean,
+        wakeKind: EncryptedOlmFcmWakeKind,
+        expectedSenderDeviceId: String?,
+        wakeReceivedAtMillis: Long,
+        currentRetryAttempt: Int,
+        failure: Throwable? = null,
+    ): Result {
+        return try {
+            EncryptedOlmFcmWakeRetryWorker.schedule(
+                context = applicationContext,
+                ownerUserId = scheduledOwnerUserId,
+                resolveOwnerFromAuth = resolveOwnerFromAuth,
+                wakeKind = wakeKind,
+                expectedSenderDeviceId = expectedSenderDeviceId,
+                wakeReceivedAtMillis = wakeReceivedAtMillis,
+                retryAttempt = currentRetryAttempt + 1,
+            )
+            Log.w(
+                TAG,
+                "Deferred encrypted FCM wake to an independent retry timer; nextRetryAttempt=" +
+                    (currentRetryAttempt + 1),
+                failure,
+            )
+            // Do not keep this resolver in the APPEND_OR_REPLACE chain while waiting.
+            Result.success()
+        } catch (schedulingFailure: Exception) {
+            Log.e(
+                TAG,
+                "Could not persist the independent encrypted FCM retry; retaining WorkManager retry.",
+                schedulingFailure,
+            )
             Result.retry()
         }
     }
@@ -207,6 +276,7 @@ internal class EncryptedOlmFcmWakeResolverWorker(
         private const val KEY_EXPECTED_DEVICE_ID = "expected_sender_device_id"
         private const val KEY_RESOLVE_OWNER_FROM_AUTH = "resolve_owner_from_auth"
         private const val KEY_WAKE_RECEIVED_AT = "wake_received_at_millis"
+        private const val KEY_RETRY_ATTEMPT = "retry_attempt"
         private const val WORK_TAG = "encrypted_olm_fcm_wake_resolver"
         private val USER_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,128}")
         private val DEVICE_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,64}")
@@ -215,30 +285,47 @@ internal class EncryptedOlmFcmWakeResolverWorker(
             context: Context,
             ownerUserId: String,
             wakeReceivedAtMillis: Long? = null,
+            retryAttempt: Int = 0,
         ) {
-            enqueue(context, ownerUserId, EncryptedOlmFcmWakeKind.INBOX, null, wakeReceivedAtMillis)
+            enqueue(
+                context, ownerUserId, EncryptedOlmFcmWakeKind.INBOX, null,
+                wakeReceivedAtMillis, retryAttempt,
+            )
         }
 
-        fun scheduleInboxAfterAuth(context: Context, wakeReceivedAtMillis: Long? = null) {
-            enqueueAfterAuth(context, EncryptedOlmFcmWakeKind.INBOX, null, wakeReceivedAtMillis)
+        fun scheduleInboxAfterAuth(
+            context: Context,
+            wakeReceivedAtMillis: Long? = null,
+            retryAttempt: Int = 0,
+        ) {
+            enqueueAfterAuth(context, EncryptedOlmFcmWakeKind.INBOX, null, wakeReceivedAtMillis, retryAttempt)
         }
 
         fun scheduleAcknowledgement(
             context: Context,
             ownerUserId: String,
             expectedSenderDeviceId: String,
+            wakeReceivedAtMillis: Long? = null,
+            retryAttempt: Int = 0,
         ) {
             require(expectedSenderDeviceId.matches(DEVICE_ID_PATTERN))
-            enqueue(context, ownerUserId, EncryptedOlmFcmWakeKind.ACKNOWLEDGEMENT, expectedSenderDeviceId)
+            enqueue(
+                context, ownerUserId, EncryptedOlmFcmWakeKind.ACKNOWLEDGEMENT,
+                expectedSenderDeviceId, wakeReceivedAtMillis, retryAttempt,
+            )
         }
 
         fun scheduleAcknowledgementAfterAuth(
             context: Context,
             expectedSenderDeviceId: String,
             wakeReceivedAtMillis: Long? = null,
+            retryAttempt: Int = 0,
         ) {
             require(expectedSenderDeviceId.matches(DEVICE_ID_PATTERN))
-            enqueueAfterAuth(context, EncryptedOlmFcmWakeKind.ACKNOWLEDGEMENT, expectedSenderDeviceId, wakeReceivedAtMillis)
+            enqueueAfterAuth(
+                context, EncryptedOlmFcmWakeKind.ACKNOWLEDGEMENT,
+                expectedSenderDeviceId, wakeReceivedAtMillis, retryAttempt,
+            )
         }
 
         private fun enqueue(
@@ -247,10 +334,14 @@ internal class EncryptedOlmFcmWakeResolverWorker(
             wakeKind: EncryptedOlmFcmWakeKind,
             expectedSenderDeviceId: String?,
             wakeReceivedAtMillis: Long? = null,
+            retryAttempt: Int = 0,
         ) {
             require(ownerUserId.matches(USER_ID_PATTERN))
-            enqueueRequest(context, ownerUserId, wakeKind, expectedSenderDeviceId, false, wakeReceivedAtMillis,
-                ExistingWorkPolicy.APPEND_OR_REPLACE)
+            require(retryAttempt >= 0)
+            enqueueRequest(
+                context, ownerUserId, wakeKind, expectedSenderDeviceId, false,
+                wakeReceivedAtMillis, retryAttempt, ExistingWorkPolicy.APPEND_OR_REPLACE,
+            )
         }
 
         private fun enqueueAfterAuth(
@@ -258,9 +349,13 @@ internal class EncryptedOlmFcmWakeResolverWorker(
             wakeKind: EncryptedOlmFcmWakeKind,
             expectedSenderDeviceId: String?,
             wakeReceivedAtMillis: Long?,
+            retryAttempt: Int = 0,
         ) {
-            enqueueRequest(context, null, wakeKind, expectedSenderDeviceId, true, wakeReceivedAtMillis,
-                ExistingWorkPolicy.KEEP)
+            require(retryAttempt >= 0)
+            enqueueRequest(
+                context, null, wakeKind, expectedSenderDeviceId, true,
+                wakeReceivedAtMillis, retryAttempt, ExistingWorkPolicy.KEEP,
+            )
         }
 
         private fun enqueueRequest(
@@ -270,6 +365,7 @@ internal class EncryptedOlmFcmWakeResolverWorker(
             expectedSenderDeviceId: String?,
             resolveOwnerFromAuth: Boolean,
             wakeReceivedAtMillis: Long?,
+            retryAttempt: Int,
             policy: ExistingWorkPolicy,
         ) {
             val request = OneTimeWorkRequestBuilder<EncryptedOlmFcmWakeResolverWorker>()
@@ -281,6 +377,7 @@ internal class EncryptedOlmFcmWakeResolverWorker(
                         KEY_EXPECTED_DEVICE_ID to expectedSenderDeviceId,
                         KEY_RESOLVE_OWNER_FROM_AUTH to resolveOwnerFromAuth,
                         KEY_WAKE_RECEIVED_AT to (wakeReceivedAtMillis ?: 0L),
+                        KEY_RETRY_ATTEMPT to retryAttempt,
                     ),
                 )
                 .addTag(WORK_TAG)
