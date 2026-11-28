@@ -32,7 +32,7 @@ internal class OlmDeliveryAckProcessor(
                 val matchingDelivery = queue.findMatchingDelivery(acknowledgement)
                 if (acknowledgement.senderUserId != senderUserId ||
                     acknowledgement.senderDeviceId != senderDeviceId ||
-                    matchingDelivery == null
+                    (matchingDelivery == null && !queue.hasMatchingDelivery(acknowledgement))
                 ) {
                     AckOutcome(unmatched = true)
                 } else {
@@ -41,7 +41,7 @@ internal class OlmDeliveryAckProcessor(
                     // remote ACK delete -> durable Room receipt -> exact outbox row delete.
                     transport.removeMyDeliveryAcknowledgement(senderDeviceId, acknowledgement)
                     recordAcknowledgement(acknowledgement, clock().coerceAtLeast(0L))
-                    onDeliveryAcknowledged(matchingDelivery, acknowledgement.relayOrigin)
+                    matchingDelivery?.let { onDeliveryAcknowledged(it, acknowledgement.relayOrigin) }
                     if (queue.removeAcknowledgedDelivery(acknowledgement)) {
                         AckOutcome(removed = true)
                     } else {
