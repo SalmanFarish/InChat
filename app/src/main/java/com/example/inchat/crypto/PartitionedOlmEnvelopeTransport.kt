@@ -141,21 +141,31 @@ internal class PartitionedOlmEnvelopeTransport(
     ): List<FirebaseOlmInboxItem> {
         val firebaseById = firebaseItems.associateBy(FirebaseOlmInboxItem::deliveryId)
         val cloudflareById = cloudflareItems.associateBy(FirebaseOlmInboxItem::deliveryId)
+        val cloudflareIds = cloudflareById.keys
+        val conflictingIds = cloudflareIds.filterTo(mutableSetOf()) { id ->
+            val firebaseItem = firebaseById[id] ?: return@filterTo false
+            val cloudflareItem = cloudflareById.getValue(id)
+            firebaseItem.copy(relayOrigin = OlmRelayOrigin.FIREBASE) !=
+                cloudflareItem.copy(relayOrigin = OlmRelayOrigin.FIREBASE)
+        }
+
         return buildList {
-            (firebaseById.keys + cloudflareById.keys).sorted().forEach { id ->
-                val firebaseItem = firebaseById[id]
-                val cloudflareItem = cloudflareById[id]
-                when {
-                    firebaseItem == null -> add(requireNotNull(cloudflareItem))
-                    cloudflareItem == null -> add(firebaseItem)
-                    firebaseItem.copy(relayOrigin = OlmRelayOrigin.FIREBASE) ==
-                        cloudflareItem.copy(relayOrigin = OlmRelayOrigin.FIREBASE) ->
-                        add(firebaseItem.copy(relayOrigin = OlmRelayOrigin.BOTH))
-                    else -> {
-                        // Never select one ciphertext when a deterministic ID collides.
-                        add(firebaseItem)
-                        add(cloudflareItem)
-                    }
+            // Each relay has its own durable FIFO (RTDB key order or Cloudflare DO
+            // sequence order). There is no shared cursor across relays, so preserve
+            // each stream as-is instead of inventing a global order from SHA IDs.
+            // New Cloudflare deliveries are emitted first; legacy Firebase deliveries
+            // follow, while exact duplicates collapse and conflicting IDs remain visible.
+            cloudflareItems.forEach { cloudflareItem ->
+                val firebaseItem = firebaseById[cloudflareItem.deliveryId]
+                if (firebaseItem != null && cloudflareItem.deliveryId !in conflictingIds) {
+                    add(cloudflareItem.copy(relayOrigin = OlmRelayOrigin.BOTH))
+                } else {
+                    add(cloudflareItem)
+                }
+            }
+            firebaseItems.forEach { firebaseItem ->
+                if (firebaseItem.deliveryId !in cloudflareIds || firebaseItem.deliveryId in conflictingIds) {
+                    add(firebaseItem)
                 }
             }
         }
