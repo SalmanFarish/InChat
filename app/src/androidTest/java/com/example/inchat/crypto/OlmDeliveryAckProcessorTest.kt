@@ -34,6 +34,35 @@ class OlmDeliveryAckProcessorTest {
     }
 
     @Test
+    fun exactAcknowledgementExposesItsDeliveryAndRelayForOlmSessionReuse() = runBlocking {
+        val store = InMemoryQueueStore()
+        val queue = OlmDeliveryQueue(store)
+        queue.enqueue("alice", "sender-device", "first-message", listOf(prepared()))
+        val row = store.rows.values.single()
+        val acknowledgement = row.toAcknowledgement().copy(relayOrigin = OlmRelayOrigin.CLOUDFLARE)
+        val transport = FakeAckTransport(listOf(acknowledgement))
+        var confirmedDelivery: QueuedOlmDeviceDelivery? = null
+        var confirmedRelay: OlmRelayOrigin? = null
+
+        val result = OlmDeliveryAckProcessor(
+            queue = queue,
+            transport = transport,
+            senderUserId = "alice",
+            senderDeviceId = "sender-device",
+            recordAcknowledgement = { _, _ -> },
+            onDeliveryAcknowledged = { delivery, relay ->
+                confirmedDelivery = delivery
+                confirmedRelay = relay
+            },
+        ).processPending()
+
+        assertEquals(1, result.removed)
+        assertEquals(row, confirmedDelivery)
+        assertEquals(OlmRelayOrigin.CLOUDFLARE, confirmedRelay)
+        assertTrue(store.rows.isEmpty())
+    }
+
+    @Test
     fun remoteAckDeletionFailurePreservesLocalCiphertextRow() = runBlocking {
         val store = InMemoryQueueStore()
         val queue = OlmDeliveryQueue(store)
@@ -393,6 +422,16 @@ class OlmDeliveryAckProcessorTest {
                     row.ownerUserId == acknowledgement.senderUserId &&
                     row.senderDeviceId == acknowledgement.senderDeviceId
             } ?: false
+
+        override fun findMatchingDelivery(
+            acknowledgement: OlmDeliveryAcknowledgement,
+        ): QueuedOlmDeviceDelivery? = rows[acknowledgement.deliveryId]?.takeIf { row ->
+            row.messageId == acknowledgement.messageId &&
+                row.recipientUserId == acknowledgement.recipientUserId &&
+                row.recipientDeviceId == acknowledgement.recipientDeviceId &&
+                row.ownerUserId == acknowledgement.senderUserId &&
+                row.senderDeviceId == acknowledgement.senderDeviceId
+        }
 
         override fun removeAcknowledgedDelivery(acknowledgement: OlmDeliveryAcknowledgement): Boolean {
             if (!hasMatchingDelivery(acknowledgement)) return false
