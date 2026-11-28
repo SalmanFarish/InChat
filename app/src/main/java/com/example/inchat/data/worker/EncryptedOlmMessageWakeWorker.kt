@@ -133,7 +133,7 @@ class EncryptedOlmMessageWakeWorker(
         return try {
             val notifications = CloudflareNotificationRepository()
             var activeLeaseRetryCount = 0
-            var dispatchResult: Result<Unit>? = null
+            var dispatchResult: kotlin.Result<Unit>? = null
             while (dispatchResult == null) {
                 val dispatchAttemptStartedAt = SystemClock.elapsedRealtime()
                 val attempt = if (groupId != null) {
