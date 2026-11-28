@@ -59,6 +59,15 @@ class EncryptedOlmInboxWorker(
 
     override suspend fun doWork(): Result {
         val workerStartedAtMillis = SystemClock.elapsedRealtime()
+        val enqueuedAtMillis = inputData.getLong(KEY_ENQUEUED_AT, 0L)
+        if (enqueuedAtMillis > 0L) {
+            Log.i(
+                TAG,
+                "Encrypted inbox WorkManager queue delay ms=" +
+                    (System.currentTimeMillis() - enqueuedAtMillis).coerceAtLeast(0L),
+            )
+        }
+        val retryAttempt = inputData.getInt(KEY_RETRY_ATTEMPT, 0).coerceAtLeast(0)
         val wakeReceivedAtMillis = inputData.getLong(KEY_WAKE_RECEIVED_AT, 0L)
         if (wakeReceivedAtMillis > 0L) {
             Log.i(
@@ -78,7 +87,14 @@ class EncryptedOlmInboxWorker(
             scheduledOwnerUserId = ownerUserId,
             authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
         )) {
-            EncryptedOlmAuthScopeDecision.WAIT_FOR_AUTH -> return Result.success()
+            EncryptedOlmAuthScopeDecision.WAIT_FOR_AUTH -> {
+                return scheduleRetryAndFinish(
+                    ownerUserId = ownerUserId,
+                    recipientDeviceId = recipientDeviceId,
+                    currentRetryAttempt = retryAttempt,
+                    wakeReceivedAtMillis = wakeReceivedAtMillis,
+                )
+            }
             EncryptedOlmAuthScopeDecision.RETIRE_STALE_SCOPE -> {
                 Log.i(TAG, "Retiring encrypted inbox polling after the signed-in account changed.")
                 cancel(applicationContext, ownerUserId, recipientDeviceId)
@@ -111,7 +127,12 @@ class EncryptedOlmInboxWorker(
                     "Encrypted inbox is waiting for a temporary local device-identity lookup failure.",
                     identityLookup.exceptionOrNull(),
                 )
-                return Result.retry()
+                return scheduleRetryAndFinish(
+                    ownerUserId = ownerUserId,
+                    recipientDeviceId = recipientDeviceId,
+                    currentRetryAttempt = retryAttempt,
+                    wakeReceivedAtMillis = wakeReceivedAtMillis,
+                )
             }
             EncryptedOlmDeviceScopeAction.RETIRE -> {
                 Log.i(TAG, "Retiring encrypted inbox polling for a missing or inactive device identity.")
@@ -380,11 +401,60 @@ class EncryptedOlmInboxWorker(
                 "Encrypted inbox worker total duration ms=" +
                     (SystemClock.elapsedRealtime() - workerStartedAtMillis).coerceAtLeast(0L),
             )
-            if (handoffResult.failed > 0 || inboxReceiveFailure != null) Result.retry() else Result.success()
+            if (handoffResult.failed > 0 || inboxReceiveFailure != null) {
+                scheduleRetryAndFinish(
+                    ownerUserId = ownerUserId,
+                    recipientDeviceId = recipientDeviceId,
+                    currentRetryAttempt = retryAttempt,
+                    wakeReceivedAtMillis = wakeReceivedAtMillis,
+                    failure = inboxReceiveFailure,
+                )
+            } else {
+                EncryptedOlmInboxRetryWakeWorker.cancel(
+                    applicationContext,
+                    ownerUserId,
+                    recipientDeviceId,
+                )
+                Result.success()
+            }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (error: Exception) {
-            Log.w(TAG, "Encrypted inbox polling will be retried.", error)
+            Log.w(TAG, "Encrypted inbox pass failed; scheduling an independent recovery wake.", error)
+            scheduleRetryAndFinish(
+                ownerUserId = ownerUserId,
+                recipientDeviceId = recipientDeviceId,
+                currentRetryAttempt = retryAttempt,
+                wakeReceivedAtMillis = wakeReceivedAtMillis,
+                failure = error,
+            )
+        }
+    }
+
+    private fun scheduleRetryAndFinish(
+        ownerUserId: String,
+        recipientDeviceId: String,
+        currentRetryAttempt: Int,
+        wakeReceivedAtMillis: Long,
+        failure: Throwable? = null,
+    ): Result {
+        return try {
+            EncryptedOlmInboxRetryWakeWorker.schedule(
+                context = applicationContext,
+                ownerUserId = ownerUserId,
+                recipientDeviceId = recipientDeviceId,
+                retryAttempt = currentRetryAttempt + 1,
+                wakeReceivedAtMillis = wakeReceivedAtMillis,
+            )
+            Log.w(
+                TAG,
+                "Inbox pass deferred to independent recovery work; nextRetryAttempt=" +
+                    (currentRetryAttempt + 1),
+                failure,
+            )
+            Result.success()
+        } catch (schedulingFailure: Exception) {
+            Log.e(TAG, "Could not persist the independent encrypted inbox retry; retaining WorkManager retry.", schedulingFailure)
             Result.retry()
         }
     }
@@ -394,6 +464,8 @@ class EncryptedOlmInboxWorker(
         private const val KEY_OWNER_USER_ID = "owner_user_id"
         private const val KEY_RECIPIENT_DEVICE_ID = "recipient_device_id"
         private const val KEY_WAKE_RECEIVED_AT = "wake_received_at_millis"
+        private const val KEY_RETRY_ATTEMPT = "retry_attempt"
+        private const val KEY_ENQUEUED_AT = "enqueued_at_millis"
         private const val PERIODIC_INTERVAL_MINUTES = 15L
         private const val MAX_NOTIFICATION_BATCH_SIZE = 50
         private const val WORK_TAG = "encrypted_olm_inbox"
@@ -410,9 +482,11 @@ class EncryptedOlmInboxWorker(
             ownerUserId: String,
             recipientDeviceId: String,
             wakeReceivedAtMillis: Long? = null,
+            retryAttempt: Int = 0,
         ) {
             require(ownerUserId.matches(USER_ID_PATTERN)) { "Owner user ID has an invalid format" }
             require(recipientDeviceId.matches(DEVICE_ID_PATTERN)) { "Recipient device ID has an invalid format" }
+            require(retryAttempt >= 0) { "Inbox retry attempt must not be negative" }
 
             val request = OneTimeWorkRequestBuilder<EncryptedOlmInboxWorker>()
                 .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
@@ -421,6 +495,8 @@ class EncryptedOlmInboxWorker(
                         KEY_OWNER_USER_ID to ownerUserId,
                         KEY_RECIPIENT_DEVICE_ID to recipientDeviceId,
                         KEY_WAKE_RECEIVED_AT to (wakeReceivedAtMillis ?: 0L),
+                        KEY_RETRY_ATTEMPT to retryAttempt,
+                        KEY_ENQUEUED_AT to System.currentTimeMillis(),
                     ),
                 )
                 .addTag(WORK_TAG)
