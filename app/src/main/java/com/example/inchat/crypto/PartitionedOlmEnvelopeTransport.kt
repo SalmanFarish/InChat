@@ -150,11 +150,13 @@ internal class PartitionedOlmEnvelopeTransport(
         }
 
         return buildList {
-            // Each relay has its own durable FIFO (RTDB key order or Cloudflare DO
-            // sequence order). There is no shared cursor across relays, so preserve
-            // each stream as-is instead of inventing a global order from SHA IDs.
-            // New Cloudflare deliveries are emitted first; legacy Firebase deliveries
-            // follow, while exact duplicates collapse and conflicting IDs remain visible.
+            // Cloudflare's Durable Object returns its server-assigned sequence order.
+            // Firebase RTDB child iteration is key order (delivery IDs are hashes),
+            // not a cross-relay chronological cursor. Preserve each adapter's stable
+            // result order and let the Olm receiver process prekeys before normal
+            // ratchet messages, which supports bounded out-of-order normal delivery.
+            // Emit Cloudflare first, then Firebase; collapse exact duplicates and keep
+            // conflicting same-ID ciphertexts visible instead of silently choosing one.
             cloudflareItems.forEach { cloudflareItem ->
                 val firebaseItem = firebaseById[cloudflareItem.deliveryId]
                 if (firebaseItem != null && cloudflareItem.deliveryId !in conflictingIds) {
