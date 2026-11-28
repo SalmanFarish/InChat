@@ -29,6 +29,7 @@ internal class OlmDeliveryWorkerRunner(
     private val clock: () -> Long = System::currentTimeMillis,
     private val maxDeliveriesPerRun: Int = DEFAULT_BATCH_SIZE,
     private val recordAcknowledgement: suspend (OlmDeliveryAcknowledgement, Long) -> Unit,
+    private val onDeliveryAcknowledged: suspend (QueuedOlmDeviceDelivery, OlmRelayOrigin) -> Unit = { _, _ -> },
     private val validateBeforeUpload: suspend (QueuedOlmDeviceDelivery) -> Boolean = { true },
     private val syncEncryptedDirectPreview: suspend (QueuedOlmDeviceDelivery) -> Unit = {},
     private val syncEncryptedGroupPreview: suspend (QueuedOlmDeviceDelivery) -> Unit = {},
@@ -54,6 +55,7 @@ internal class OlmDeliveryWorkerRunner(
                 senderUserId = senderUserId,
                 senderDeviceId = senderDeviceId,
                 recordAcknowledgement = recordAcknowledgement,
+                onDeliveryAcknowledged = onDeliveryAcknowledged,
                 clock = clock,
             ).processPending()
         } else {
