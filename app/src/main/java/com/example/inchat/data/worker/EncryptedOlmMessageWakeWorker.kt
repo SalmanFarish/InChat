@@ -133,7 +133,8 @@ class EncryptedOlmMessageWakeWorker(
         return try {
             val notifications = CloudflareNotificationRepository()
             var activeLeaseRetryCount = 0
-            val dispatch = while (true) {
+            var dispatchResult: Result<Unit>? = null
+            while (dispatchResult == null) {
                 val dispatchAttemptStartedAt = SystemClock.elapsedRealtime()
                 val attempt = if (groupId != null) {
                     notifications.notifyEncryptedGroupDelivery(
@@ -173,22 +174,22 @@ class EncryptedOlmMessageWakeWorker(
                 if (leaseRetryDelayMillis == null ||
                     activeLeaseRetryCount >= MAX_ACTIVE_PUSH_LEASE_RETRIES
                 ) {
-                    break attempt
+                    dispatchResult = attempt
+                } else {
+                    activeLeaseRetryCount++
+                    Log.w(
+                        TAG,
+                        "Cloudflare is already dispatching this encrypted delivery; retrying after " +
+                            "${leaseRetryDelayMillis}ms " +
+                            "($activeLeaseRetryCount/$MAX_ACTIVE_PUSH_LEASE_RETRIES).",
+                        attemptFailure,
+                    )
+                    // Retry the same idempotent delivery after the 30-second server
+                    // lease expires, instead of entering minutes of WorkManager backoff.
+                    delay(leaseRetryDelayMillis)
                 }
-
-                activeLeaseRetryCount++
-                Log.w(
-                    TAG,
-                    "Cloudflare is already dispatching this encrypted delivery; retrying after " +
-                        "${leaseRetryDelayMillis}ms " +
-                        "($activeLeaseRetryCount/$MAX_ACTIVE_PUSH_LEASE_RETRIES).",
-                    attemptFailure,
-                )
-                // Retry the same idempotent delivery after the 30-second server
-                // lease expires, instead of entering minutes of WorkManager backoff.
-                delay(leaseRetryDelayMillis)
             }
-            val failure = dispatch.exceptionOrNull()
+            val failure = requireNotNull(dispatchResult).exceptionOrNull()
             when {
                 failure == null -> Result.success()
                 notifications.isRetryableNotificationFailure(failure) -> {
