@@ -262,11 +262,23 @@ internal class OlmPendingReceiptProcessor(
                     }
                 }
 
-                for (receipt in pendingReceipts) {
-                    processReceipt(receipt, isDeferred = false)
-                }
-                for (receipt in deferredReceipts) {
-                    processReceipt(receipt, isDeferred = true)
+                // A session's first Olm prekey envelope creates the inbound
+                // session. Always stage those before normal ratchet messages in
+                // the same batch, even when a relay's item keys are not chronological.
+                // Olm normal messages carry ratchet positions and may arrive out of
+                // order after the session exists; they must never precede its prekey.
+                val orderedReceipts = buildList {
+                    pendingReceipts.forEach { add(it to false) }
+                    deferredReceipts.forEach { add(it to true) }
+                }.sortedWith(
+                    compareBy<Pair<OlmInboundReceiptEntity, Boolean>>(
+                        { receiptProcessingPriority(it.first) },
+                        { it.first.receivedAtMillis },
+                        { it.first.receiptId },
+                    ),
+                )
+                for ((receipt, isDeferred) in orderedReceipts) {
+                    processReceipt(receipt, isDeferred)
                 }
 
                 OlmPendingReceiptProcessingResult(
@@ -283,6 +295,18 @@ internal class OlmPendingReceiptProcessor(
                 )
             }
         }
+
+    private fun receiptProcessingPriority(receipt: OlmInboundReceiptEntity): Int =
+        runCatching {
+            when (
+                OlmInboundCiphertextKind.fromEnvelope(
+                    EncryptedOlmEnvelopeCodec.decode(receipt.envelope),
+                )
+            ) {
+                OlmInboundCiphertextKind.PRE_KEY -> 0
+                OlmInboundCiphertextKind.NORMAL -> 1
+            }
+        }.getOrDefault(-1)
 
     private companion object {
         val PROCESSOR_MUTEX = Mutex()
