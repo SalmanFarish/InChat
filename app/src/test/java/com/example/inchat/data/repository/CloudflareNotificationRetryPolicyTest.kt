@@ -15,7 +15,7 @@ class CloudflareNotificationRetryPolicyTest {
 
         assertEquals(
             DEFAULT_ACTIVE_PUSH_LEASE_RETRY_DELAY_MILLIS,
-            activeEncryptedPushLeaseRetryDelayMillis(error),
+            requireNotNull(activeEncryptedPushLeaseRetryDelayMillis(error)),
         )
     }
 
