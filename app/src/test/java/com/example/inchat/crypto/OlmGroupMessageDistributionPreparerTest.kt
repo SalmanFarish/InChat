@@ -228,6 +228,7 @@ class OlmGroupMessageDistributionPreparerTest {
             targetUid: String,
             deviceId: String,
             keyId: String,
+            publishedOneTimeKeys: List<SignedOlmPreKey>,
             scope: OlmPreKeyClaimScope,
         ): Boolean {
             assertEquals("group", scope.conversationType)
