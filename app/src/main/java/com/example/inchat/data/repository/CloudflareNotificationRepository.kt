@@ -42,19 +42,10 @@ internal fun activeEncryptedPushLeaseRetryDelayMillis(error: Throwable): Long? {
         return null
     }
 
-    val serverHint = Regex("\\\"retryAfterMillis\\\"\\s*:\\s*(\\d+)")
-        .find(httpError.responseBody)
-        ?.groupValues
-        ?.getOrNull(1)
-        ?.toLongOrNull()
-
-    return (serverHint ?: DEFAULT_ACTIVE_PUSH_LEASE_RETRY_DELAY_MILLIS)
-        .coerceIn(MIN_ACTIVE_PUSH_LEASE_RETRY_DELAY_MILLIS, MAX_ACTIVE_PUSH_LEASE_RETRY_DELAY_MILLIS)
+    return DEFAULT_ACTIVE_PUSH_LEASE_RETRY_DELAY_MILLIS
 }
 
 internal const val DEFAULT_ACTIVE_PUSH_LEASE_RETRY_DELAY_MILLIS = 31_000L
-internal const val MIN_ACTIVE_PUSH_LEASE_RETRY_DELAY_MILLIS = 250L
-internal const val MAX_ACTIVE_PUSH_LEASE_RETRY_DELAY_MILLIS = 31_000L
 
 /**
  * Calls the Cloudflare Worker for trusted notification delivery and
