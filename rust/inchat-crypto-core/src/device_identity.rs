@@ -2108,7 +2108,9 @@ fn find_relay_confirmed_outbound_olm_session(
                 && state.session_remote_identity_keys
                     .get(*session_id)
                     .is_some_and(|identity| identity == remote_identity_key)
-                && state.sessions.contains_key(*session_id)
+                && state.sessions
+                    .get(*session_id)
+                    .is_some_and(|session| session.has_received_message())
         })
         .map(|(session_id, _)| session_id.clone())
         .max()
@@ -3828,9 +3830,11 @@ mod tests {
     #[test]
     fn outbound_olm_session_reuse_requires_exact_relay_ack_and_peer_identity() {
         let alice = Account::new();
+        let alice_identity_key = alice.curve25519_key();
         let mut bob = Account::new();
         bob.generate_one_time_keys(1);
-        let bob_identity_key = bob.curve25519_key().to_base64();
+        let bob_identity = bob.curve25519_key();
+        let bob_identity_key = bob_identity.to_base64();
         let bob_one_time_key = *bob.one_time_keys().values().next().expect("Bob prekey exists");
         let session = alice
             .create_outbound_session(
@@ -3892,6 +3896,37 @@ mod tests {
             &bob_identity_key,
             "cloudflare",
         ).expect("exact durable acknowledgement binds the session to its relay");
+
+        assert_eq!(
+            None,
+            super::find_relay_confirmed_outbound_olm_session(
+                &state,
+                &bob_identity_key,
+                "cloudflare",
+            ),
+            "A durable inbox ACK alone does not establish the sender ratchet",
+        );
+
+        // The peer must actually decrypt the prekey and send a reply before
+        // the session can switch to normal Double Ratchet messages.
+        let initial = state.sessions.get_mut(&session_id).unwrap()
+            .encrypt("initial message")
+            .expect("initial prekey encrypts");
+        let prekey = match initial {
+            OlmMessage::PreKey(message) => message,
+            OlmMessage::Normal(_) => panic!("first session message must be prekey"),
+        };
+        bob.mark_keys_as_published();
+        let inbound = bob.create_inbound_session(
+            SessionConfig::version_1(),
+            alice_identity_key,
+            &prekey,
+        ).expect("Bob decrypts the initial prekey");
+        let reply = inbound.session.encrypt("peer reply")
+            .expect("Bob's reply encrypts");
+        state.sessions.get_mut(&session_id).unwrap()
+            .decrypt(&reply)
+            .expect("Alice receives and decrypts Bob's reply");
 
         assert_eq!(
             Some(session_id.clone()),
