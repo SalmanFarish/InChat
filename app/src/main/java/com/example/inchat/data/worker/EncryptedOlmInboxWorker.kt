@@ -558,11 +558,18 @@ class EncryptedOlmInboxWorker(
             val workManager = WorkManager.getInstance(context.applicationContext)
             workManager.cancelUniqueWork(immediateWorkName(ownerUserId, recipientDeviceId))
             workManager.cancelUniqueWork(periodicWorkName(ownerUserId, recipientDeviceId))
+            EncryptedOlmInboxRetryWakeWorker.cancel(
+                context.applicationContext,
+                ownerUserId,
+                recipientDeviceId,
+            )
         }
 
         /** Cancel only encrypted inbox jobs when the Firebase auth scope changes. */
         fun cancelAll(context: Context) {
-            WorkManager.getInstance(context.applicationContext).cancelAllWorkByTag(WORK_TAG)
+            val workManager = WorkManager.getInstance(context.applicationContext)
+            workManager.cancelAllWorkByTag(WORK_TAG)
+            workManager.cancelAllWorkByTag("encrypted_olm_inbox_retry_wake")
         }
 
         private fun immediateWorkName(ownerUserId: String, recipientDeviceId: String) =
