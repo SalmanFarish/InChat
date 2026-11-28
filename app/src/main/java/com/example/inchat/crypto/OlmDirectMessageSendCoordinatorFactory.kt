@@ -6,6 +6,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import com.example.inchat.data.local.LocalChatDatabase
+import com.example.inchat.data.repository.CloudflareWorkerConfig
 import com.example.inchat.data.worker.EncryptedOlmDeliveryWorker
 import com.example.inchat.data.worker.EncryptedOlmInboxWorker
 import com.example.inchat.data.worker.FcmTokenRegistrationWorker
@@ -36,6 +37,11 @@ internal class OlmDirectMessageSendCoordinatorFactory(
 
             override fun findEstablishedOutboundSession(remoteDevice: PublicDeviceKeyBundle): String? =
                 olmSessions.findEstablishedOutboundSession(remoteDevice)
+
+            override fun findRelayConfirmedOutboundSession(
+                remoteDevice: PublicDeviceKeyBundle,
+                relayOrigin: OlmRelayOrigin,
+            ): String? = olmSessions.findRelayConfirmedOutboundSession(remoteDevice, relayOrigin)
 
             override fun createOutboundSession(
                 remoteDevice: PublicDeviceKeyBundle,
@@ -80,6 +86,11 @@ internal class OlmDirectMessageSendCoordinatorFactory(
                 directory = directory,
                 sessions = sessionAdapter,
                 trustVerifier = trust,
+                expectedRelayOrigin = if (CloudflareWorkerConfig.isDirectOlmMailboxEnabled) {
+                    OlmRelayOrigin.CLOUDFLARE
+                } else {
+                    OlmRelayOrigin.FIREBASE
+                },
             ),
             queue = queue,
             trustVerifier = trust,
