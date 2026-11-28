@@ -19,6 +19,29 @@ internal data class PreparedOlmDelivery(
  * direct-message coordinator commits the complete prepared fan-out to the
  * durable Room outbox; this class itself never transmits application messages.
  */
+/**
+ * Keep secure first-message setup bounded. RTDB key claims are multiple network
+ * operations, so probing an entire 20-key bundle serially can stall a send.
+ * A small deterministic sample preserves OTK use when available; the signed
+ * fallback key is the protocol-supported path when sampled keys are already claimed.
+ */
+internal const val MAX_ONE_TIME_PREKEY_CLAIM_ATTEMPTS = 2
+
+internal fun selectOneTimePrekeyClaimCandidates(
+    oneTimeKeys: List<SignedOlmPreKey>,
+    senderUserId: String,
+    messageId: String,
+    recipientDeviceId: String,
+): List<SignedOlmPreKey> {
+    if (oneTimeKeys.isEmpty()) return emptyList()
+    val seed = "$senderUserId|$messageId|$recipientDeviceId".hashCode()
+    val startIndex = (seed and Int.MAX_VALUE) % oneTimeKeys.size
+    val count = minOf(MAX_ONE_TIME_PREKEY_CLAIM_ATTEMPTS, oneTimeKeys.size)
+    return List(count) { offset ->
+        oneTimeKeys[(startIndex + offset) % oneTimeKeys.size]
+    }
+}
+
 internal fun interface OlmFirstMessagePreparer {
     suspend fun prepareFirstMessage(
         payload: OlmAuthenticatedMessagePayload,
@@ -110,6 +133,7 @@ internal interface OlmOutboundKeyDirectory {
         targetUid: String,
         deviceId: String,
         keyId: String,
+        publishedOneTimeKeys: List<SignedOlmPreKey>,
         scope: OlmPreKeyClaimScope,
     ): Boolean
 }
@@ -170,24 +194,36 @@ internal class OlmOutboundDeliveryPreparer(
         // pre-key handshake and remains independently decryptable on arrival.
         val establishedSessionId = sessions.findEstablishedOutboundSession(remoteDevice)
         val sessionId = establishedSessionId ?: run {
+            val claimScope = OlmPreKeyClaimScope.direct(
+                conversationId = payload.conversationId,
+                peerUserId = payload.conversationPeerUserId,
+            )
+            val candidates = selectOneTimePrekeyClaimCandidates(
+                oneTimeKeys = remoteDevice.oneTimeKeys,
+                senderUserId = payload.senderUserId,
+                messageId = payload.messageId,
+                recipientDeviceId = recipientDeviceId,
+            )
             var claimedPreKey: SignedOlmPreKey? = null
-            for (candidate in remoteDevice.oneTimeKeys) {
+            for (candidate in candidates) {
                 if (directory.claimOneTimePreKey(
-                        recipientUserId,
-                        recipientDeviceId,
-                        candidate.keyId,
-                        OlmPreKeyClaimScope.direct(
-                            conversationId = payload.conversationId,
-                            peerUserId = payload.conversationPeerUserId,
-                        ),
+                        targetUid = recipientUserId,
+                        deviceId = recipientDeviceId,
+                        keyId = candidate.keyId,
+                        // Reuse the already signature-verified directory snapshot.
+                        // The old implementation fetched this same key list again
+                        // for every candidate claim.
+                        publishedOneTimeKeys = remoteDevice.oneTimeKeys,
+                        scope = claimScope,
                     )) {
                     claimedPreKey = candidate
                     break
                 }
             }
 
-            // The signed fallback key is reusable and remains safe as a last resort
-            // when all one-time keys have already been atomically claimed.
+            // Do not scan all 20 OTKs over the network. If this message's small,
+            // deterministic sample is already claimed, the signed fallback is the
+            // intended reusable prekey path and avoids serial claim latency.
             val selectedPreKey = claimedPreKey ?: requireNotNull(remoteDevice.fallbackKey) {
                 "Recipient device has no signed fallback prekey"
             }
