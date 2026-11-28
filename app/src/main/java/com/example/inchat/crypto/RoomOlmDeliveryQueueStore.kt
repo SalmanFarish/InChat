@@ -185,6 +185,20 @@ internal class RoomOlmDeliveryQueueStore(
             senderDeviceId = acknowledgement.senderDeviceId,
         )
 
+    override fun findMatchingDelivery(
+        acknowledgement: OlmDeliveryAcknowledgement,
+    ): QueuedOlmDeviceDelivery? {
+        val row = dao.getByDeliveryId(acknowledgement.deliveryId) ?: return null
+        if (
+            row.messageId != acknowledgement.messageId ||
+            row.recipientUserId != acknowledgement.recipientUserId ||
+            row.recipientDeviceId != acknowledgement.recipientDeviceId ||
+            row.ownerUserId != acknowledgement.senderUserId ||
+            row.senderDeviceId != acknowledgement.senderDeviceId
+        ) return null
+        return row.toDelivery()
+    }
+
     override fun removeAcknowledgedDelivery(acknowledgement: OlmDeliveryAcknowledgement): Boolean =
         database.runInTransaction(Callable {
             dao.removeAcknowledgedDelivery(
