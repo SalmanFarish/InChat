@@ -95,6 +95,23 @@ internal object NativeCryptoBridge {
         remoteIdentityKey: String,
     ): String?
 
+    /** Persist that the recipient durably acknowledged this session's initial prekey delivery. */
+    external fun nativeConfirmOutboundOlmSessionRelay(
+        store: CryptoStateStore,
+        deviceId: String,
+        sessionId: String,
+        remoteIdentityKey: String,
+        relayRoute: String,
+    ): Boolean
+
+    /** Find a reusable session bound to the exact peer identity and ordered relay. */
+    external fun nativeFindRelayConfirmedOutboundOlmSession(
+        store: CryptoStateStore,
+        deviceId: String,
+        remoteIdentityKey: String,
+        relayRoute: String,
+    ): String?
+
     /** Create and persist an outbound Olm session; returns its opaque session ID. */
     external fun nativeCreateOutboundOlmSession(
         store: CryptoStateStore,
