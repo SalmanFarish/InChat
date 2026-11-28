@@ -3917,7 +3917,7 @@ mod tests {
             OlmMessage::Normal(_) => panic!("first session message must be prekey"),
         };
         bob.mark_keys_as_published();
-        let inbound = bob.create_inbound_session(
+        let mut inbound = bob.create_inbound_session(
             SessionConfig::version_1(),
             alice_identity_key,
             &prekey,
