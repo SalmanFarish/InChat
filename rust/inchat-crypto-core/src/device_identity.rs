@@ -1583,7 +1583,7 @@ fn decode_device_crypto_state(
             account: Account::from(account_pickle),
             sessions,
             session_remote_identity_keys,
-            session_relay_routes: std::collections::BTreeMap::new(),
+            session_relay_routes,
             pending_decryptions,
             pending_group_decryptions,
             pending_outbound_group_messages,
