@@ -148,7 +148,6 @@ internal object EncryptedOlmForegroundInboxMonitor {
         wakeJob = scope.launch {
             do {
                 wakeAgain = false
-                delay(100L)
                 if (!isForegroundInboxWakeInScope(
                         isForeground = foreground,
                         activeOwnerUserId = ownerUserId,

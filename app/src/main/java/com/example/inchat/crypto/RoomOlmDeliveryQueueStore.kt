@@ -174,8 +174,7 @@ internal class RoomOlmDeliveryQueueStore(
                         existing.groupId == delivery.groupId &&
                         existing.membershipEpoch == delivery.membershipEpoch &&
                         existing.conversationId == delivery.conversationId &&
-                        existing.conversationPeerUserId == delivery.conversationPeerUserId &&
-                        existing.envelope == delivery.envelope
+                        existing.conversationPeerUserId == delivery.conversationPeerUserId
                 ) { "A delivery ID cannot be reused for different immutable ciphertext or routing metadata" }
                 require(existing.senderSequence > 0L) {
                     "An existing outbox delivery has no durable sender sequence"

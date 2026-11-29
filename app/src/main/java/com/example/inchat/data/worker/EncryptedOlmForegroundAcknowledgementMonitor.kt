@@ -140,7 +140,6 @@ internal object EncryptedOlmForegroundAcknowledgementMonitor {
         wakeJob = scope.launch {
             do {
                 wakeAgain = false
-                delay(100L)
                 if (!isForegroundAcknowledgementWakeInScope(
                         isForeground = foreground,
                         activeOwnerUserId = this@EncryptedOlmForegroundAcknowledgementMonitor.ownerUserId,

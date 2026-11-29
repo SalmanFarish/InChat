@@ -13,16 +13,21 @@ import com.example.inchat.crypto.OlmDeliveryWorkerRunResult
 import com.example.inchat.crypto.OlmDeliveryWorkerRunner
 import com.example.inchat.crypto.OlmOutgoingDeliveryTransport
 import com.example.inchat.crypto.PartitionedOlmEnvelopeTransport
+import com.example.inchat.crypto.QueuedOlmDeviceDelivery
 import com.example.inchat.crypto.RoomOlmDeliveryQueueStore
 import com.example.inchat.crypto.TrustedDeviceRepository
 import com.example.inchat.data.local.LocalChatDatabase
 import com.example.inchat.data.repository.CloudflareWorkerConfig
+import com.example.inchat.data.repository.CloudflareNotificationRepository
 import com.example.inchat.data.repository.GroupChatRepository
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * Sends one freshly committed direct message on the foreground coroutine instead
@@ -39,6 +44,78 @@ internal object EncryptedOlmForegroundDeliveryDispatcher {
     private val DEVICE_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,64}")
     private val MESSAGE_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,128}")
     private const val GROUP_FOREGROUND_UPLOAD_WORKERS = 4
+    // FCM dispatch runs independently of the relay upload. A durable WorkManager wake
+    // is queued first so process death cannot discard the notification attempt.
+    private val immediateWakeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private fun dispatchImmediateWake(
+        context: Context,
+        ownerUserId: String,
+        senderDeviceId: String,
+        delivery: QueuedOlmDeviceDelivery,
+        groupId: String? = null,
+        membershipEpoch: Long? = null,
+    ) {
+        val conversationId = requireNotNull(delivery.conversationId)
+        val peerUserId = delivery.conversationPeerUserId
+        EncryptedOlmMessageWakeWorker.schedule(
+            context = context,
+            ownerUserId = ownerUserId,
+            senderDeviceId = senderDeviceId,
+            recipientUserId = delivery.recipientUserId,
+            recipientDeviceId = delivery.recipientDeviceId,
+            deliveryId = delivery.deliveryId,
+            messageId = delivery.messageId,
+            conversationId = conversationId,
+            groupId = groupId,
+            membershipEpoch = membershipEpoch,
+            conversationPeerUserId = peerUserId,
+        )
+
+        immediateWakeScope.launch {
+            val startedAt = System.nanoTime()
+            val notifications = CloudflareNotificationRepository()
+            val result = if (groupId == null) {
+                notifications.notifyEncryptedDelivery(
+                    senderUserId = ownerUserId,
+                    chatId = conversationId,
+                    recipientUserId = delivery.recipientUserId,
+                    deliveryId = delivery.deliveryId,
+                    messageId = delivery.messageId,
+                    senderDeviceId = senderDeviceId,
+                    recipientDeviceId = delivery.recipientDeviceId,
+                )
+            } else {
+                notifications.notifyEncryptedGroupDelivery(
+                    senderUserId = ownerUserId,
+                    groupId = groupId,
+                    membershipEpoch = requireNotNull(membershipEpoch),
+                    recipientUserId = delivery.recipientUserId,
+                    deliveryId = delivery.deliveryId,
+                    messageId = delivery.messageId,
+                    senderDeviceId = senderDeviceId,
+                    recipientDeviceId = delivery.recipientDeviceId,
+                )
+            }
+            val failure = result.exceptionOrNull()
+            Log.i(
+                TAG,
+                "Immediate encrypted ${if (groupId == null) "direct" else "group"} FCM dispatch duration ms=" +
+                    ((System.nanoTime() - startedAt) / 1_000_000L).coerceAtLeast(0L) +
+                    ", accepted=" + (failure == null),
+            )
+            if (failure == null) {
+                EncryptedOlmMessageWakeWorker.cancel(
+                    context = context,
+                    ownerUserId = ownerUserId,
+                    senderDeviceId = senderDeviceId,
+                    deliveryId = delivery.deliveryId,
+                )
+            } else {
+                Log.w(TAG, "Immediate encrypted FCM dispatch failed; durable WorkManager wake remains queued.", failure)
+            }
+        }
+    }
 
     suspend fun dispatch(
         context: Context,
@@ -148,18 +225,11 @@ internal object EncryptedOlmForegroundDeliveryDispatcher {
                 }
             },
             notifyEncryptedRecipient = { delivery ->
-                EncryptedOlmMessageWakeWorker.schedule(
+                dispatchImmediateWake(
                     context = appContext,
                     ownerUserId = ownerUserId,
                     senderDeviceId = senderDeviceId,
-                    recipientUserId = delivery.recipientUserId,
-                    recipientDeviceId = delivery.recipientDeviceId,
-                    deliveryId = delivery.deliveryId,
-                    messageId = delivery.messageId,
-                    conversationId = requireNotNull(delivery.conversationId),
-                    groupId = null,
-                    membershipEpoch = null,
-                    conversationPeerUserId = requireNotNull(delivery.conversationPeerUserId),
+                    delivery = delivery,
                 )
             },
             messageIdFilter = messageId,
@@ -285,12 +355,13 @@ internal object EncryptedOlmForegroundDeliveryDispatcher {
                 }
             },
             notifyEncryptedRecipient = { delivery ->
-                EncryptedOlmMessageWakeWorker.schedule(
-                    context = appContext, ownerUserId = ownerUserId, senderDeviceId = senderDeviceId,
-                    recipientUserId = delivery.recipientUserId, recipientDeviceId = delivery.recipientDeviceId,
-                    deliveryId = delivery.deliveryId, messageId = delivery.messageId,
-                    conversationId = requireNotNull(delivery.conversationId),
-                    groupId = groupId, membershipEpoch = membershipEpoch, conversationPeerUserId = null,
+                dispatchImmediateWake(
+                    context = appContext,
+                    ownerUserId = ownerUserId,
+                    senderDeviceId = senderDeviceId,
+                    delivery = delivery,
+                    groupId = groupId,
+                    membershipEpoch = membershipEpoch,
                 )
             },
             onTiming = { stage, elapsedMillis ->
