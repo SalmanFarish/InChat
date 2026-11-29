@@ -18,8 +18,8 @@ import kotlinx.coroutines.launch
 /**
  * Owns the foreground encrypted-inbox listener for the authenticated account/device.
  * A companion monitor watches the sender's device-scoped durable ACK path. RTDB
- * callbacks only wake existing durable workers; all validation and processing
- * stays in the ciphertext and acknowledgement worker pipelines.
+ * callbacks execute the shared encrypted inbox pipeline directly while foreground;
+ * WorkManager remains the durable process-death and background recovery mechanism.
  *
  * A cancelled RTDB listener is removed by Firebase. Keeping its old reference
  * would make attachIfReady believe a live listener still exists forever, silently
