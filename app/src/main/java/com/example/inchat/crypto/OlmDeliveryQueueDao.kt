@@ -208,13 +208,6 @@ interface OlmDeliveryQueueDao {
             "AND earlier.recipientDeviceId = olm_device_deliveries.recipientDeviceId " +
             "AND earlier.senderSequence < olm_device_deliveries.senderSequence " +
             "AND earlier.status IN ('QUEUED', 'IN_FLIGHT', 'FAILED')) " +
-            "AND NOT EXISTS (SELECT 1 FROM olm_device_deliveries AS earlier " +
-            "WHERE earlier.ownerUserId = olm_device_deliveries.ownerUserId " +
-            "AND earlier.senderDeviceId = olm_device_deliveries.senderDeviceId " +
-            "AND earlier.recipientUserId = olm_device_deliveries.recipientUserId " +
-            "AND earlier.recipientDeviceId = olm_device_deliveries.recipientDeviceId " +
-            "AND earlier.senderSequence < olm_device_deliveries.senderSequence " +
-            "AND earlier.status IN ('QUEUED', 'IN_FLIGHT', 'FAILED')) " +
             "ORDER BY CASE WHEN status IN ('QUEUED', 'UPLOADED') THEN nextAttemptAtMillis ELSE leaseUntilMillis END ASC, deliveryId ASC " +
             "LIMIT 1"
     )
@@ -226,6 +219,13 @@ interface OlmDeliveryQueueDao {
             "AND messageId = :messageId AND " +
             "((status IN ('QUEUED', 'UPLOADED') AND nextAttemptAtMillis <= :nowMillis) " +
             "OR (status = 'IN_FLIGHT' AND leaseUntilMillis <= :nowMillis)) " +
+            "AND NOT EXISTS (SELECT 1 FROM olm_device_deliveries AS earlier " +
+            "WHERE earlier.ownerUserId = olm_device_deliveries.ownerUserId " +
+            "AND earlier.senderDeviceId = olm_device_deliveries.senderDeviceId " +
+            "AND earlier.recipientUserId = olm_device_deliveries.recipientUserId " +
+            "AND earlier.recipientDeviceId = olm_device_deliveries.recipientDeviceId " +
+            "AND earlier.senderSequence < olm_device_deliveries.senderSequence " +
+            "AND earlier.status IN ('QUEUED', 'IN_FLIGHT', 'FAILED')) " +
             "ORDER BY CASE WHEN status IN ('QUEUED', 'UPLOADED') THEN nextAttemptAtMillis ELSE leaseUntilMillis END ASC, deliveryId ASC " +
             "LIMIT 1"
     )

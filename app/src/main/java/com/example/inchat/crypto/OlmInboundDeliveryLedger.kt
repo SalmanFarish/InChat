@@ -33,6 +33,7 @@ internal fun validateOlmInboundReceiptIntegrity(receipt: OlmInboundReceiptEntity
         "Inbound receipt recipient device is invalid"
     }
     require(receipt.receivedAtMillis >= 0L) { "Inbound receipt receive time is invalid" }
+    require(receipt.senderSequence >= 0L) { "Inbound sender sequence is invalid" }
     val status = runCatching { OlmInboundReceiptStatus.valueOf(receipt.status) }
         .getOrElse { throw IllegalArgumentException("Inbound receipt status is invalid", it) }
     when (status) {
@@ -103,10 +104,12 @@ internal class OlmInboundDeliveryLedger(
         messageId: String,
         encodedEnvelope: String,
         receivedAtMillis: Long,
+        senderSequence: Long = 0L,
     ): OlmInboundRegistration {
         require(USER_ID_PATTERN.matches(senderUserId)) { "Sender user ID has an invalid format" }
         require(MESSAGE_ID_PATTERN.matches(messageId)) { "Message ID has an invalid format" }
         require(receivedAtMillis >= 0) { "Receive time must not be negative" }
+        require(senderSequence >= 0L) { "Sender sequence must not be negative" }
 
         val envelope = EncryptedOlmEnvelopeCodec.decode(encodedEnvelope)
         require(envelope.recipientDeviceId == localDeviceId) {
@@ -128,6 +131,7 @@ internal class OlmInboundDeliveryLedger(
             status = OlmInboundReceiptStatus.PENDING.name,
             receivedAtMillis = receivedAtMillis,
             processedAtMillis = null,
+            senderSequence = senderSequence,
         )
         val inserted = dao.insertIfAbsent(row)
         val stored = dao.getByReceiptId(receiptId)
@@ -136,6 +140,12 @@ internal class OlmInboundDeliveryLedger(
             return OlmInboundRegistration.CONFLICT
         }
         if (stored.envelopeSha256 != envelopeDigest) return OlmInboundRegistration.CONFLICT
+        if (stored.senderSequence > 0L && senderSequence > 0L && stored.senderSequence != senderSequence) {
+            return OlmInboundRegistration.CONFLICT
+        }
+        if (stored.senderSequence == 0L && senderSequence > 0L) {
+            dao.updateSenderSequenceIfMissing(receiptId, senderSequence)
+        }
         if (inserted != -1L) return OlmInboundRegistration.NEW
         return when (stored.status) {
             OlmInboundReceiptStatus.PROCESSED.name,

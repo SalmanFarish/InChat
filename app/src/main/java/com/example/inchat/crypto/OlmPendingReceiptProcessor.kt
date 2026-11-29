@@ -273,6 +273,9 @@ internal class OlmPendingReceiptProcessor(
                 }.sortedWith(
                     compareBy<Pair<OlmInboundReceiptEntity, Boolean>>(
                         { receiptProcessingPriority(it.first) },
+                        { it.first.senderUserId },
+                        { it.first.senderDeviceId },
+                        { if (it.first.senderSequence > 0L) it.first.senderSequence else it.first.receivedAtMillis },
                         { it.first.receivedAtMillis },
                         { it.first.receiptId },
                     ),

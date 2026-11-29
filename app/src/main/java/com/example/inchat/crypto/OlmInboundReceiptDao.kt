@@ -13,6 +13,9 @@ interface OlmInboundReceiptDao {
     @Query("SELECT * FROM olm_inbound_receipts WHERE receiptId = :receiptId LIMIT 1")
     fun getByReceiptId(receiptId: String): OlmInboundReceiptEntity?
 
+    @Query("UPDATE olm_inbound_receipts SET senderSequence = :senderSequence WHERE receiptId = :receiptId AND senderSequence = 0")
+    fun updateSenderSequenceIfMissing(receiptId: String, senderSequence: Long): Int
+
     /** Highest persisted mailbox receive-order marker for this local account. */
     @Query("SELECT MAX(receivedAtMillis) FROM olm_inbound_receipts WHERE recipientUserId = :recipientUserId")
     fun getLatestReceivedAtMillis(recipientUserId: String): Long?

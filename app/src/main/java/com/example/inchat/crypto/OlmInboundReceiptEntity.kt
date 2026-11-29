@@ -1,5 +1,6 @@
 package com.example.inchat.crypto
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -28,6 +29,7 @@ data class OlmInboundReceiptEntity(
     val processedAtMillis: Long?,
     /** Latest failed processing attempt; null means never attempted. */
     val lastAttemptAtMillis: Long? = null,
+    @ColumnInfo(defaultValue = "0") val senderSequence: Long = 0L,
 )
 
 /** FINALIZED means Room commit and native staged-plaintext cleanup both completed. */
