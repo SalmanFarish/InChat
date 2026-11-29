@@ -250,15 +250,15 @@ fun EditProfileScreen(
             Button(
                 onClick = {
                     if (cleanName.length > 30) {
-                        errorMessage = "Display name must be 30 characters or less."
+                        errorMessage = "Your name can be up to 30 characters."
                         return@Button
                     }
                     if (cleanBio.length > 160) {
-                        errorMessage = "Bio must be 160 characters or less."
+                        errorMessage = "Your bio can be up to 160 characters."
                         return@Button
                     }
                     if (uid.isBlank()) {
-                        errorMessage = "Unable to identify your account."
+                        errorMessage = "We could not find your account."
                         return@Button
                     }
 
@@ -274,7 +274,7 @@ fun EditProfileScreen(
                             onProfileSaved(cleanName, cleanBio)
                         }.onFailure { error ->
                             saving = false
-                            errorMessage = error.message ?: "Could not save profile."
+                            errorMessage = error.message ?: "We could not save your profile. Please try again."
                         }
                     }
                 },
