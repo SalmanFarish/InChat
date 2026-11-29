@@ -611,6 +611,9 @@ class EncryptedOlmDeliveryWorker(
                         intent.conversationId + "/" + intent.messageId + ".",
                     error,
                 )
+                // This intent may have committed only part of its per-device fan-out.
+                // Do not advance any later direct-message ratchet until it is retried.
+                break
             }
         }
 

@@ -80,6 +80,24 @@ internal class EncryptedDirectPendingMessageRepository(
             }
         }
 
+    /**
+     * A foreground send may advance the Olm ratchet only when it is the oldest
+     * account-scoped pending intent. Older intents can have partially committed
+     * device fan-out, so later sends must wait for ordered recovery.
+     */
+    suspend fun isOldestPendingOutgoingIntent(
+        ownerUserId: String,
+        conversationId: String,
+        messageId: String,
+    ): Boolean = withContext(ioDispatcher) {
+        require(ID.matches(ownerUserId) && ID.matches(messageId))
+        require(conversationId.matches(CONVERSATION_ID))
+        requireAuthenticatedOwner(ownerUserId)
+        val oldest = dao.getPendingMessagesForOwner(ownerUserId).firstOrNull()
+        requireAuthenticatedOwner(ownerUserId)
+        oldest?.conversationId == conversationId && oldest.messageId == messageId
+    }
+
     /** Live encrypted local timeline rows waiting for delivery in one conversation. */
     fun observePendingOutgoingIntents(
         ownerUserId: String,
