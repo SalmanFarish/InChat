@@ -86,6 +86,101 @@ internal object EncryptedOlmForegroundInboxMonitor {
         }
     }
 
+    /**
+     * Routes a metadata-only FCM wake directly to the active foreground device.
+     * Background or not-yet-provisioned devices retain the auth/device resolver
+     * and WorkManager recovery path.
+     */
+    fun wakeFromPush(
+        context: Context,
+        expectedOwnerUserId: String,
+        wakeReceivedAtMillis: Long,
+    ) {
+        scope.launch {
+            val activeDeviceId = deviceId
+            if (activeDeviceId != null && isForegroundInboxWakeInScope(
+                    isForeground = foreground,
+                    activeOwnerUserId = ownerUserId,
+                    expectedOwnerUserId = expectedOwnerUserId,
+                    activeDeviceId = activeDeviceId,
+                    expectedDeviceId = activeDeviceId,
+                    authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
+                )
+            ) {
+                requestForegroundInboxPass(
+                    context = context.applicationContext,
+                    ownerUserId = expectedOwnerUserId,
+                    recipientDeviceId = activeDeviceId,
+                    wakeReceivedAtMillis = wakeReceivedAtMillis,
+                )
+            } else {
+                EncryptedOlmFcmWakeResolverWorker.scheduleInbox(
+                    context = context.applicationContext,
+                    ownerUserId = expectedOwnerUserId,
+                    wakeReceivedAtMillis = wakeReceivedAtMillis,
+                )
+            }
+        }
+    }
+
+    /** One coalesced direct inbox pass; callbacks during execution request one more pass. */
+    private fun requestForegroundInboxPass(
+        context: Context,
+        ownerUserId: String,
+        recipientDeviceId: String,
+        wakeReceivedAtMillis: Long = 0L,
+    ) {
+        if (wakeJob?.isActive == true) {
+            wakeAgain = true
+            return
+        }
+        wakeAgain = false
+        wakeJob = scope.launch {
+            do {
+                wakeAgain = false
+                delay(100L)
+                if (!isForegroundInboxWakeInScope(
+                        isForeground = foreground,
+                        activeOwnerUserId = this@EncryptedOlmForegroundInboxMonitor.ownerUserId,
+                        expectedOwnerUserId = ownerUserId,
+                        activeDeviceId = deviceId,
+                        expectedDeviceId = recipientDeviceId,
+                        authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
+                    )
+                ) {
+                    return@launch
+                }
+
+                // Run the exact same durable receive/decrypt/Room-commit pipeline
+                // as WorkManager, directly in this foreground process. The shared
+                // process mutex serializes the listener and recovery-worker paths.
+                val result = withContext(Dispatchers.IO) {
+                    EncryptedOlmInboxPipeline.run(
+                        context = context,
+                        ownerUserId = ownerUserId,
+                        recipientDeviceId = recipientDeviceId,
+                        wakeReceivedAtMillis = wakeReceivedAtMillis,
+                    )
+                }
+                if (result != EncryptedOlmInboxExecutionResult.SUCCESS) {
+                    Log.w(
+                        "InChatInboxMonitor",
+                        "Foreground encrypted inbox pass did not complete cleanly; handing recovery to WorkManager.",
+                    )
+                    EncryptedOlmInboxWorker.wake(context, ownerUserId, recipientDeviceId)
+                    return@launch
+                }
+            } while (wakeAgain && isForegroundInboxWakeInScope(
+                    isForeground = foreground,
+                    activeOwnerUserId = this@EncryptedOlmForegroundInboxMonitor.ownerUserId,
+                    expectedOwnerUserId = ownerUserId,
+                    activeDeviceId = deviceId,
+                    expectedDeviceId = recipientDeviceId,
+                    authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
+                ))
+        }
+    }
+
     private fun attachIfReady() {
         if (!foreground || reference != null || reconnectJob?.isActive == true) return
         val context = appContext ?: return
@@ -100,71 +195,25 @@ internal object EncryptedOlmForegroundInboxMonitor {
         lateinit var inboxListener: ChildEventListener
         inboxListener = object : ChildEventListener {
             private fun wakeInbox() {
-                if (!foreground ||
-                    ownerUserId != uid ||
-                    deviceId != localDeviceId ||
-                    FirebaseAuth.getInstance().currentUser?.uid != uid
+                if (!isForegroundInboxWakeInScope(
+                        isForeground = foreground,
+                        activeOwnerUserId = ownerUserId,
+                        expectedOwnerUserId = uid,
+                        activeDeviceId = deviceId,
+                        expectedDeviceId = localDeviceId,
+                        authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
+                    )
                 ) return
 
                 // A live callback proves the listener is healthy; start future
                 // cancellation recovery from its shortest delay.
                 reconnectFailureCount = 0
-
-                // Firebase replays existing children individually on attach.
-                // Coalesce that initial burst and remember changes that arrive
-                // while a pass is already processing its previous mailbox snapshot.
-                if (wakeJob?.isActive == true) {
-                    wakeAgain = true
-                    return
-                }
-                wakeAgain = false
-                wakeJob = scope.launch {
-                    do {
-                        wakeAgain = false
-                        delay(100L)
-                        if (!isForegroundInboxWakeInScope(
-                                isForeground = foreground,
-                                activeOwnerUserId = ownerUserId,
-                                expectedOwnerUserId = uid,
-                                activeDeviceId = deviceId,
-                                expectedDeviceId = localDeviceId,
-                                authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
-                            )
-                        ) {
-                            return@launch
-                        }
-
-                        // Run the exact same durable receive/decrypt/Room-commit
-                        // pipeline as WorkManager, directly in this foreground
-                        // process. The shared pipeline mutex serializes both entry
-                        // points so the native Olm receive ratchet is never advanced
-                        // concurrently by the listener and a recovery worker.
-                        val result = withContext(Dispatchers.IO) {
-                            EncryptedOlmInboxPipeline.run(
-                                context = context,
-                                ownerUserId = uid,
-                                recipientDeviceId = localDeviceId,
-                            )
-                        }
-                        if (result != EncryptedOlmInboxExecutionResult.SUCCESS) {
-                            Log.w(
-                                "InChatInboxMonitor",
-                                "Foreground encrypted inbox pass did not complete cleanly; handing recovery to WorkManager.",
-                            )
-                            EncryptedOlmInboxWorker.wake(context, uid, localDeviceId)
-                            return@launch
-                        }
-                    } while (wakeAgain && isForegroundInboxWakeInScope(
-                            isForeground = foreground,
-                            activeOwnerUserId = ownerUserId,
-                            expectedOwnerUserId = uid,
-                            activeDeviceId = deviceId,
-                            expectedDeviceId = localDeviceId,
-                            authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
-                        ))
-                }
+                requestForegroundInboxPass(
+                    context = context,
+                    ownerUserId = uid,
+                    recipientDeviceId = localDeviceId,
+                )
             }
-
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) = wakeInbox()
             override fun onChildChanged(snapshot: DataSnapshot, previousChildName: String?) = wakeInbox()
             override fun onChildRemoved(snapshot: DataSnapshot) = Unit
