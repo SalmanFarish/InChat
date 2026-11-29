@@ -121,7 +121,7 @@ internal class OlmSessionRepository(
      * acknowledged, and only when subsequent deliveries use that same FIFO relay.
      * Pre-migration sessions intentionally miss and establish one fresh handshake.
      */
-    fun findRelayConfirmedOutboundSession(
+    override fun findRelayConfirmedOutboundSession(
         remoteDevice: PublicDeviceKeyBundle,
         relayOrigin: OlmRelayOrigin,
     ): String? {
