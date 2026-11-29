@@ -28,6 +28,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -252,12 +253,13 @@ fun ChatScreen(
         blockState !=
                 BlockState.NONE
 
-    var messageText by
-    remember {
+    // Keep an in-progress draft across activity recreation, but reset it
+    // when navigation switches to a different direct conversation.
+    var messageText by rememberSaveable(chatId) {
         mutableStateOf("")
     }
 
-    var draftBeforeEdit by remember {
+    var draftBeforeEdit by rememberSaveable(chatId) {
         mutableStateOf<String?>(null)
     }
 
