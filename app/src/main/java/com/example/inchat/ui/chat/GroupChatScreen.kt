@@ -228,7 +228,7 @@ fun GroupChatScreen(
             onDeleteForMe = {
                 messageForActions = null
                 groupViewModel.deleteMessagesForMe(setOf(message.id)) { success, error ->
-                    if (!success) actionMessage = error ?: "Could not delete message for you."
+                    if (!success) actionMessage = error ?: "We could not delete this message for you. Please try again."
                 }
             },
             onDeleteForEveryone = {
@@ -237,7 +237,7 @@ fun GroupChatScreen(
                     messageIds = setOf(message.id),
                     currentUserId = currentUserId
                 ) { success, error ->
-                    if (!success) actionMessage = error ?: "Could not delete message for everyone."
+                    if (!success) actionMessage = error ?: "We could not delete this message for everyone. Please try again."
                 }
             },
             onSelectMessages = {
@@ -453,8 +453,8 @@ fun GroupChatScreen(
                     .padding(innerPadding)
             ) {
                 ChatConversationLoadingState(
-                    title = "Opening group",
-                    description = "Loading group details and messages"
+                    title = "Opening group chat",
+                    description = "Loading group info and messages"
                 )
             }
         }
@@ -462,14 +462,14 @@ fun GroupChatScreen(
         if (showClearChatConfirmation) {
             ClearChatConfirmationDialog(
                 title = "Clear group chat?",
-                description = "This removes the group history from your view only. Other group members will keep their messages.",
+                description = "This will clear the messages from your chat only. Other group members will still see them.",
                 onConfirm = {
                     showClearChatConfirmation = false
                     groupViewModel.clearChatForMe { success, error ->
                         actionMessage = if (success) {
-                            "Group chat cleared for you"
+                            "Your group chat has been cleared."
                         } else {
-                            error ?: "Could not clear group chat."
+                            error ?: "We could not clear the group chat. Please try again."
                         }
                     }
                 },
@@ -480,9 +480,9 @@ fun GroupChatScreen(
             if (showDeleteSelectedForMeConfirmation) {
             AlertDialog(
                 onDismissRequest = { showDeleteSelectedForMeConfirmation = false },
-                title = { Text("Delete selected messages for you?") },
+                title = { Text("Delete these messages for you?") },
                 text = {
-                    Text("These messages will disappear only from your view. Other group members will keep them.")
+                    Text("These messages will be deleted from your chat only. Other group members will still see them.")
                 },
                 confirmButton = {
                     TextButton(
@@ -491,7 +491,7 @@ fun GroupChatScreen(
                             val ids = selectedMessageIds
                             groupViewModel.deleteMessagesForMe(ids) { success, error ->
                                 selectedMessageIds = emptySet()
-                                if (!success) actionMessage = error ?: "Could not delete selected messages."
+                                if (!success) actionMessage = error ?: "We could not delete the selected messages. Please try again."
                             }
                         }
                     ) { Text("Delete for me", color = MaterialTheme.colorScheme.error) }
@@ -507,9 +507,9 @@ fun GroupChatScreen(
     if (showDeleteSelectedForEveryoneConfirmation) {
             AlertDialog(
                 onDismissRequest = { showDeleteSelectedForEveryoneConfirmation = false },
-                title = { Text("Delete selected messages?") },
+                title = { Text("Delete these messages for everyone?") },
                 text = {
-                    Text("These messages will be removed for all group members. This cannot be undone.")
+                    Text("These messages will be deleted for everyone in this group. You cannot undo this.")
                 },
                 confirmButton = {
                     TextButton(
@@ -518,7 +518,7 @@ fun GroupChatScreen(
                             val ids = selectedMessageIds
                             groupViewModel.deleteMessagesForEveryone(ids, currentUserId) { success, error ->
                                 selectedMessageIds = emptySet()
-                                if (!success) actionMessage = error ?: "Could not delete selected messages."
+                                if (!success) actionMessage = error ?: "We could not delete the selected messages. Please try again."
                             }
                         }
                     ) { Text("Delete for everyone", color = MaterialTheme.colorScheme.error) }
