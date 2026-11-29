@@ -144,6 +144,19 @@ beforeEach(async () => {
             lastSenderId: "alice",
             unreadCount: 0,
           },
+          group: {
+            chatId: "group",
+            chatType: "group",
+            groupName: "Test group",
+            memberCount: 2,
+            otherUserId: "",
+            otherUsername: "",
+            lastMessage: "Encrypted message",
+            lastTimestamp: 1000,
+            lastSenderId: "bob",
+            lastSenderNickname: "bob",
+            unreadCount: 3,
+          },
         },
         bob: {
           dm: {
@@ -332,6 +345,43 @@ test("group inbox previews cannot be written by group members", async () => {
       lastTimestamp: 2000,
       lastSenderId: "alice",
     }),
+  );
+});
+
+test("a group member can atomically mark their own group inbox as read", async () => {
+  const aliceDb = testEnv.authenticatedContext("alice").database();
+  const malloryDb = testEnv.authenticatedContext("mallory").database();
+
+  // This mirrors GroupChatRepository.markGroupRead: the cursor mirrors and
+  // Worker-owned unread badge are advanced in one multi-location update.
+  await assertSucceeds(
+    update(ref(aliceDb), {
+      "groupReads/alice/group": 2000,
+      "chats/group/groupReadCursors/alice": 2000,
+      "userChats/alice/group/unreadCount": 0,
+    }),
+  );
+
+  assert.equal(
+    (await get(ref(aliceDb, "userChats/alice/group/unreadCount"))).val(),
+    0,
+  );
+  assert.equal(
+    (await get(ref(aliceDb, "groupReads/alice/group"))).val(),
+    2000,
+  );
+  assert.equal(
+    (await get(ref(aliceDb, "chats/group/groupReadCursors/alice"))).val(),
+    2000,
+  );
+
+  // Clients may clear their own counter, but may not increment it or edit the
+  // Worker-authored preview, nor clear another member's counter.
+  await assertFails(
+    set(ref(aliceDb, "userChats/alice/group/unreadCount"), 1),
+  );
+  await assertFails(
+    set(ref(malloryDb, "userChats/alice/group/unreadCount"), 0),
   );
 });
 
