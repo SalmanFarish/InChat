@@ -3,4 +3,7 @@
     <files-path
         name="verified_update_apks"
         path="updates/" />
+    <cache-path
+        name="shareable_app_apk"
+        path="shared_apk/" />
 </paths>

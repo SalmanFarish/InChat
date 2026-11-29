@@ -1,5 +1,13 @@
 package com.example.inchat.ui.settings
 
+import android.content.Intent
+import android.widget.Toast
+import androidx.compose.material.icons.outlined.Share
+import com.example.inchat.update.InstalledApkShare
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
 import com.example.inchat.ui.components.inChatOutlinedTextFieldColors
 import com.example.inchat.ui.components.InChatActionDialog
 
@@ -371,6 +379,31 @@ fun SettingsScreen(
                     title = "App updates",
                     description = "Check for the latest InChat version.",
                     onClick = onAppUpdatesClick
+                )
+                Spacer(Modifier.height(9.dp))
+                SettingsNavigationRow(
+                    icon = Icons.Outlined.Share,
+                    title = "Share InChat",
+                    description = "Send the installed APK using Quick Share or another app.",
+                    onClick = {
+                        coroutineScope.launch {
+                            try {
+                                val shareIntent = InstalledApkShare.createShareIntent(context)
+                                context.startActivity(
+                                    Intent.createChooser(shareIntent, "Share InChat")
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (failure: Exception) {
+                                Toast.makeText(
+                                    context,
+                                    failure.message ?: "Could not prepare InChat for sharing.",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }
                 )
             }
 
