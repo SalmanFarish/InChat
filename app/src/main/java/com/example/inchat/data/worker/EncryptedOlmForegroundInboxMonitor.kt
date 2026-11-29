@@ -229,3 +229,18 @@ internal fun foregroundInboxReconnectDelayMillis(failureCount: Int): Long {
     val exponent = (failureCount.coerceAtLeast(1) - 1).coerceAtMost(5)
     return (1_000L shl exponent).coerceAtMost(30_000L)
 }
+
+
+/** A foreground inbox callback may execute only for the exact active auth/device scope. */
+internal fun isForegroundInboxWakeInScope(
+    isForeground: Boolean,
+    activeOwnerUserId: String?,
+    expectedOwnerUserId: String,
+    activeDeviceId: String?,
+    expectedDeviceId: String,
+    authenticatedUserId: String?,
+): Boolean =
+    isForeground &&
+        activeOwnerUserId == expectedOwnerUserId &&
+        activeDeviceId == expectedDeviceId &&
+        authenticatedUserId == expectedOwnerUserId
