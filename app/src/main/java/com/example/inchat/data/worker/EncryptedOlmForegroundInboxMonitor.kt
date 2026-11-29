@@ -14,6 +14,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Owns the foreground encrypted-inbox listener for the authenticated account/device.
@@ -138,11 +139,13 @@ internal object EncryptedOlmForegroundInboxMonitor {
                         // process. The shared pipeline mutex serializes both entry
                         // points so the native Olm receive ratchet is never advanced
                         // concurrently by the listener and a recovery worker.
-                        val result = EncryptedOlmInboxPipeline.run(
-                            context = context,
-                            ownerUserId = uid,
-                            recipientDeviceId = localDeviceId,
-                        )
+                        val result = withContext(Dispatchers.IO) {
+                            EncryptedOlmInboxPipeline.run(
+                                context = context,
+                                ownerUserId = uid,
+                                recipientDeviceId = localDeviceId,
+                            )
+                        }
                         if (result != EncryptedOlmInboxExecutionResult.SUCCESS) {
                             Log.w(
                                 "InChatInboxMonitor",
