@@ -77,8 +77,10 @@ class OlmSenderRecipientRecoveryIntegrationTest {
                 targetUid: String,
                 deviceId: String,
                 keyId: String,
+                publishedOneTimeKeys: List<SignedOlmPreKey>,
                 scope: OlmPreKeyClaimScope,
             ): Boolean {
+                assertEquals(recipientBundle.oneTimeKeys, publishedOneTimeKeys)
                 assertEquals(conversationId, scope.conversationId)
                 assertEquals("direct", scope.conversationType)
                 assertEquals(recipientUserId, scope.conversationPeerUserId)
