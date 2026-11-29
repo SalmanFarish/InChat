@@ -149,14 +149,9 @@ internal class PartitionedOlmEnvelopeTransport(
                 cloudflareItem.copy(relayOrigin = OlmRelayOrigin.FIREBASE)
         }
 
-        return buildList {
-            // Cloudflare's Durable Object returns its server-assigned sequence order.
-            // Firebase RTDB child iteration is key order (delivery IDs are hashes),
-            // not a cross-relay chronological cursor. Preserve each adapter's stable
-            // result order and let the Olm receiver process prekeys before normal
-            // ratchet messages, which supports bounded out-of-order normal delivery.
-            // Emit Cloudflare first, then Firebase; collapse exact duplicates and keep
-            // conflicting same-ID ciphertexts visible instead of silently choosing one.
+        val merged = buildList {
+            // Collapse exact duplicates, but keep conflicting same-ID ciphertexts
+            // visible so the inbound receipt ledger can reject the collision.
             cloudflareItems.forEach { cloudflareItem ->
                 val firebaseItem = firebaseById[cloudflareItem.deliveryId]
                 if (firebaseItem != null && cloudflareItem.deliveryId !in conflictingIds) {
@@ -170,6 +165,14 @@ internal class PartitionedOlmEnvelopeTransport(
                     add(firebaseItem)
                 }
             }
+        }
+
+        // A sender-device ratchet can have deliveries on both relays during
+        // migration. Sort across the combined set, not just within each relay.
+        // Legacy rows predate the monotonic sequence and must drain first.
+        return merged.groupBy { it.senderUid to it.senderDeviceId }.values.flatMap { stream ->
+            stream.filter { it.senderSequence <= 0L } +
+                stream.filter { it.senderSequence > 0L }.sortedBy { it.senderSequence }
         }
     }
 

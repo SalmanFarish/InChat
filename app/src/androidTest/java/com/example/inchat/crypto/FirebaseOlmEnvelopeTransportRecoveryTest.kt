@@ -98,13 +98,21 @@ class FirebaseOlmEnvelopeTransportRecoveryTest {
             messageId = "second-in-mailbox",
             senderSequence = 2L,
         )
+        val legacy = inboxItem().copy(
+            deliveryId = "8".repeat(64),
+            messageId = "legacy-before-sequenced",
+        )
         store.seedInbox(first)
         store.seedInbox(second)
+        store.seedInbox(legacy)
 
         val received = transport(store, user = { "bob" })
             .readMyDeviceInbox("recipient-device")
 
-        assertEquals(listOf("first-in-mailbox", "second-in-mailbox"), received.map { it.messageId })
+        assertEquals(
+            listOf("legacy-before-sequenced", "first-in-mailbox", "second-in-mailbox"),
+            received.map { it.messageId },
+        )
     }
 
     @Test

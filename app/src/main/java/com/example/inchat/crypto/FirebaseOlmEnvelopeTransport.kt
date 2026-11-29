@@ -326,11 +326,12 @@ internal class FirebaseOlmEnvelopeTransport(
         val records = relayStore.readInbox(uid, deviceId)
         requireAuthenticatedUserId(uid)
         val parsed = records.mapNotNull { parseInboxItem(it, deviceId) }
-        // RTDB child keys are delivery hashes, not ratchet order. Sort only
-        // complete sender-device streams by their durable per-device sequence.
-        // Mixed legacy/new streams retain relay ordering until legacy rows drain.
+        // RTDB child keys are delivery hashes, not ratchet order. Legacy
+        // rows predate sequence migration; drain them before the newly
+        // sequenced stream, then sort that stream explicitly.
         return parsed.groupBy { it.senderUid to it.senderDeviceId }.values.flatMap { stream ->
-            if (stream.all { it.senderSequence > 0L }) stream.sortedBy { it.senderSequence } else stream
+            stream.filter { it.senderSequence <= 0L } +
+                stream.filter { it.senderSequence > 0L }.sortedBy { it.senderSequence }
         }
     }
 
