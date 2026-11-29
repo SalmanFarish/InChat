@@ -236,7 +236,7 @@ internal object AppUpdateRepository {
             require(downloadedBytes == update.sizeBytes) {
                 "The APK download is incomplete."
             }
-            val actualDigest = digest.digest().joinToString("") { "%02x".format(it) }
+            val actualDigest = digest.digest().joinToString("") { "%02x".format(it.toInt() and 0xff) }
             require(actualDigest == update.sha256) {
                 "The APK checksum does not match GitHub. The file was discarded."
             }
@@ -289,7 +289,7 @@ internal object AppUpdateRepository {
         }
 
         val candidateVersion = AppVersion.parse(candidate.versionName)
-        require(candidateVersion == update.version) {
+        require(candidateVersion != null && candidateVersion.compareTo(update.version) == 0) {
             "The APK version does not match the GitHub release tag."
         }
 
@@ -317,7 +317,7 @@ internal object AppUpdateRepository {
             return signatures.orEmpty().map { signature ->
                 MessageDigest.getInstance("SHA-256")
                     .digest(signature.toByteArray())
-                    .joinToString("") { "%02x".format(it) }
+                    .joinToString("") { "%02x".format(it.toInt() and 0xff) }
             }.toSet()
         }
 

@@ -47,6 +47,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
+@Suppress("DEPRECATION")
+private fun readInstalledVersionName(context: android.content.Context): String =
+    runCatching {
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName
+    }.getOrNull().orEmpty().ifBlank { "Unknown" }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppUpdateScreen(
@@ -55,10 +61,7 @@ fun AppUpdateScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val installedVersion = remember {
-        runCatching {
-            @Suppress("DEPRECATION")
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        }.getOrNull().orEmpty().ifBlank { "Unknown" }
+        readInstalledVersionName(context)
     }
 
     var result by remember { mutableStateOf<AppUpdateCheckResult?>(null) }

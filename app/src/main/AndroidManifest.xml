@@ -70,7 +70,7 @@
         <!-- Share only APKs stored in the app-private updates directory with Android's installer. -->
         <provider
             android:name="androidx.core.content.FileProvider"
-            android:authorities="\${applicationId}.updates"
+            android:authorities="${applicationId}.updates"
             android:exported="false"
             android:grantUriPermissions="true">
             <meta-data
