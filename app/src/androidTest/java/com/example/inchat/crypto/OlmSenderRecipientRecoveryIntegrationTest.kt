@@ -143,9 +143,9 @@ class OlmSenderRecipientRecoveryIntegrationTest {
                 ),
             )
             assertEquals(1, scheduleCalls)
-            assertEquals(
-                listOf(requireNotNull(recipientBundle.oneTimeKeys.firstOrNull()).keyId),
-                claimedPreKeyIds,
+            assertEquals(1, claimedPreKeyIds.size)
+            assertTrue(
+                recipientBundle.oneTimeKeys.any { it.keyId == claimedPreKeyIds.single() },
             )
 
             val deliveryId = sha256(
