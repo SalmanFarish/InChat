@@ -256,10 +256,9 @@ internal class DeviceKeyDirectoryRepository(
             .child(targetUid)
             .child(deviceId)
             .child(keyId)
-        val existingIndex = claimantIndexReference.get().await()
-        if (existingIndex.getValue(Boolean::class.java) != true) {
-            claimantIndexReference.setValue(true).await()
-        }
+        // Rules allow an owner to write the same true marker again. This keeps
+        // interrupted retries idempotent without a read-before-write round trip.
+        claimantIndexReference.setValue(true).await()
 
         val claimReference = database.reference
             .child(CLAIMS_NODE)
