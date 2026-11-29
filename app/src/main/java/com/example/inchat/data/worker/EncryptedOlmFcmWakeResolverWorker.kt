@@ -227,9 +227,16 @@ internal class EncryptedOlmFcmWakeResolverWorker(
             context: Context,
             ownerUserId: String,
             expectedSenderDeviceId: String,
+            wakeReceivedAtMillis: Long? = null,
         ) {
             require(expectedSenderDeviceId.matches(DEVICE_ID_PATTERN))
-            enqueue(context, ownerUserId, EncryptedOlmFcmWakeKind.ACKNOWLEDGEMENT, expectedSenderDeviceId)
+            enqueue(
+                context,
+                ownerUserId,
+                EncryptedOlmFcmWakeKind.ACKNOWLEDGEMENT,
+                expectedSenderDeviceId,
+                wakeReceivedAtMillis,
+            )
         }
 
         fun scheduleAcknowledgementAfterAuth(
