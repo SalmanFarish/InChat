@@ -84,6 +84,7 @@ internal object EncryptedOlmForegroundAcknowledgementMonitor {
                 context = context.applicationContext,
                 ownerUserId = expectedOwnerUserId,
                 expectedSenderDeviceId = expectedSenderDeviceId,
+                wakeReceivedAtMillis = wakeReceivedAtMillis,
             )
         }.onFailure { error ->
             Log.w(TAG, "Could not persist encrypted ACK recovery work.", error)
