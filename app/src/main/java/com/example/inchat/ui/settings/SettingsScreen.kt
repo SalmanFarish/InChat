@@ -25,6 +25,7 @@ import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Logout
 import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.SystemUpdateAlt
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material.icons.outlined.ContentCopy
@@ -73,6 +74,7 @@ fun SettingsScreen(
     onBackClick: () -> Unit,
     onPrivacyClick: () -> Unit,
     onDeviceTransferClick: () -> Unit,
+    onAppUpdatesClick: () -> Unit,
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
@@ -359,6 +361,16 @@ fun SettingsScreen(
                     title = "Move to a new phone",
                     description = "Use a QR code to move your secure InChat identity to a new phone.",
                     onClick = onDeviceTransferClick
+                )
+            }
+
+            item {
+                SettingsSectionLabel("APP")
+                SettingsNavigationRow(
+                    icon = Icons.Outlined.SystemUpdateAlt,
+                    title = "App updates",
+                    description = "Check for the latest InChat version.",
+                    onClick = onAppUpdatesClick
                 )
             }
 

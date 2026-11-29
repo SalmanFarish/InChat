@@ -100,6 +100,7 @@ import com.example.inchat.ui.search.SearchViewModel
 import com.example.inchat.ui.settings.PrivacySettingsScreen
 import com.example.inchat.ui.settings.SettingsScreen
 import com.example.inchat.ui.settings.DeviceTransferScreen
+import com.example.inchat.ui.settings.AppUpdateScreen
 import com.example.inchat.ui.theme.GoogleSansFlex
 import com.example.inchat.ui.theme.InChatMotion
 import kotlinx.coroutines.delay
@@ -862,7 +863,16 @@ fun InChatApp(
 
                     onDeviceTransferClick = {
                         navController.navigate("device_transfer")
+                    },
+                    onAppUpdatesClick = {
+                        navController.navigate("app_updates")
                     }
+                )
+            }
+
+            composable("app_updates") {
+                AppUpdateScreen(
+                    onBackClick = { handleBack() }
                 )
             }
 
