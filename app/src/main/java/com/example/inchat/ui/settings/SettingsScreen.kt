@@ -356,8 +356,8 @@ fun SettingsScreen(
                 SettingsSectionLabel("DEVICES")
                 SettingsNavigationRow(
                     icon = Icons.Outlined.Lock,
-                    title = "Transfer to a new phone",
-                    description = "Move this phone's encrypted identity using QR pairing.",
+                    title = "Move to a new phone",
+                    description = "Use a QR code to move your secure InChat identity to a new phone.",
                     onClick = onDeviceTransferClick
                 )
             }
@@ -367,7 +367,7 @@ fun SettingsScreen(
                 SettingsNavigationRow(
                     icon = Icons.Outlined.Visibility,
                     title = "Privacy & visibility",
-                    description = "Control last seen, online status, read receipts and more.",
+                    description = "Choose who can see your last seen time, online status and read receipts.",
                     onClick = onPrivacyClick
                 )
             }
@@ -480,7 +480,7 @@ fun SettingsScreen(
                             } catch (e: Exception) {
                                 addPasswordLoading = false
                                 addPasswordError = e.message
-                                    ?: "Google confirmation failed. Please try again."
+                                    ?: "We could not verify your Google account. Please try again."
                             }
                         }
                     }
@@ -584,7 +584,7 @@ fun SettingsScreen(
 
                     Spacer(Modifier.height(9.dp))
                     Text(
-                        text = "At least 6 characters. You will confirm ownership of your Google account before the password is linked.",
+                        text = "Use at least 6 characters. You will verify your Google account before adding the password.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -618,7 +618,7 @@ fun SettingsScreen(
     if (showDeleteDialog) {
         InChatActionDialog(
             title = "Delete account?",
-            description = "This permanently deletes your InChat profile, username reservation, presence data, blocked-user entries and recent-chat data. You will also be removed from every group.",
+            description = "This permanently deletes your InChat profile, username, online status, blocked users and recent chats. You will also leave all groups.",
             titleIcon = Icons.Outlined.DeleteForever,
             confirmLabel = "Delete account",
             confirmIcon = Icons.Outlined.DeleteForever,
@@ -676,7 +676,7 @@ fun SettingsScreen(
 
                     if (isGoogleAccount) {
                         Text(
-                            text = "Confirm this action with your Google account.",
+                            text = "Verify this action with your Google account.",
                             style = MaterialTheme.typography.bodyMedium
                         )
                     } else {
