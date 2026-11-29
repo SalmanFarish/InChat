@@ -404,7 +404,7 @@ fun HomeScreen(
         val selectedCount = selectedConversations.size
         InChatActionDialog(
             title = if (selectedCount == 1) "Delete this chat?" else "Delete $selectedCount chats?",
-            description = "Selected chats will be removed from your inbox. For group chats, this also removes your membership.",
+            description = "The selected chats will be removed from your inbox. You will also leave any selected groups.",
             confirmLabel = "Delete",
             confirmIcon = Icons.Outlined.DeleteOutline,
             confirmDestructive = true,
@@ -419,7 +419,7 @@ fun HomeScreen(
                         chatType = conversation.chatType
                     ) { success, error ->
                         if (!success) {
-                            actionMessage = error ?: "Could not delete a selected chat."
+                            actionMessage = error ?: "We could not delete one of the selected chats. Please try again."
                         }
                     }
                 }
@@ -618,7 +618,7 @@ fun HomeScreen(
                                 ) { success, error ->
                                     selectedConversation = null
                                     if (!success) {
-                                        actionMessage = error ?: "Could not update favorites."
+                                        actionMessage = error ?: "We could not update favorites. Please try again."
                                     }
                                 }
                             },
@@ -630,7 +630,7 @@ fun HomeScreen(
                                 ) { success, error ->
                                     selectedConversation = null
                                     if (!success) {
-                                        actionMessage = error ?: "Could not update the pin."
+                                        actionMessage = error ?: "We could not update the pinned chat. Please try again."
                                     }
                                 }
                             },
@@ -642,7 +642,7 @@ fun HomeScreen(
                                 ) { success, error ->
                                     selectedConversation = null
                                     if (!success) {
-                                        actionMessage = error ?: "Could not update hidden chats."
+                                        actionMessage = error ?: "We could not update hidden chats. Please try again."
                                     }
                                 }
                             },
@@ -656,7 +656,7 @@ fun HomeScreen(
                                     chatId = conversation.chatId,
                                     chatType = conversation.chatType
                                 ) { success, error ->
-                                    if (!success) actionMessage = error ?: "Could not delete chat."
+                                    if (!success) actionMessage = error ?: "We could not delete this chat. Please try again."
                                 }
                             },
                             onDelete = { pendingDeleteConversation = conversation }
@@ -748,7 +748,7 @@ fun HomeScreen(
                                 ) { success, error ->
                                     selectedConversation = null
                                     if (!success) {
-                                        actionMessage = error ?: "Could not update favorites."
+                                        actionMessage = error ?: "We could not update favorites. Please try again."
                                     }
                                 }
                             },
@@ -760,7 +760,7 @@ fun HomeScreen(
                                         ) { success, error ->
                                             selectedConversation = null
                                             if (!success) {
-                                                actionMessage = error ?: "Could not update the pin."
+                                                actionMessage = error ?: "We could not update the pinned chat. Please try again."
                                             }
                                         }
                                     },
@@ -772,7 +772,7 @@ fun HomeScreen(
                                         ) { success, error ->
                                             selectedConversation = null
                                             if (!success) {
-                                                actionMessage = error ?: "Could not update hidden chats."
+                                                actionMessage = error ?: "We could not update hidden chats. Please try again."
                                             }
                                         }
                                     },
@@ -786,7 +786,7 @@ fun HomeScreen(
                                             chatId = conversation.chatId,
                                             chatType = conversation.chatType
                                         ) { success, error ->
-                                            if (!success) actionMessage = error ?: "Could not delete chat."
+                                            if (!success) actionMessage = error ?: "We could not delete this chat. Please try again."
                                         }
                                     },
                                     onDelete = { pendingDeleteConversation = conversation }
@@ -832,7 +832,7 @@ fun HomeScreen(
                                     hidden = shouldHide
                                 ) { success, error ->
                                     if (!success) {
-                                        actionMessage = error ?: "Could not update hidden chats."
+                                        actionMessage = error ?: "We could not update hidden chats. Please try again."
                                     }
                                 }
                             }
@@ -850,7 +850,7 @@ fun HomeScreen(
                                     favorite = shouldFavorite
                                 ) { success, error ->
                                     if (!success) {
-                                        actionMessage = error ?: "Could not update favorites."
+                                        actionMessage = error ?: "We could not update favorites. Please try again."
                                     }
                                 }
                             }
@@ -1733,19 +1733,19 @@ private fun ConversationActionsPopup(
                     )
                     ConversationActionRow(
                         icon = Icons.Outlined.DeleteOutline,
-                        title = "Delete Chat",
+                        title = "Delete chat",
                         destructive = true,
                         onClick = onConfirmDelete
                     )
                 } else {
                     ConversationActionRow(
                         icon = Icons.Default.Check,
-                        title = "Select Chat",
+                        title = "Select chat",
                         onClick = onSelectChat
                     )
                     ConversationActionRow(
                         icon = if (conversation.isFavorite) Icons.Filled.Star else Icons.Outlined.Star,
-                        title = if (conversation.isFavorite) "Remove from Favorites" else "Add to Favorites",
+                        title = if (conversation.isFavorite) "Remove from favorites" else "Add to favorites",
                         onClick = onToggleFavorite
                     )
                     ConversationActionRow(
@@ -1760,7 +1760,7 @@ private fun ConversationActionsPopup(
                     )
                     ConversationActionRow(
                         icon = Icons.Outlined.DeleteOutline,
-                        title = "Delete Chat",
+                        title = "Delete chat",
                         destructive = true,
                         onClick = onDelete
                     )
