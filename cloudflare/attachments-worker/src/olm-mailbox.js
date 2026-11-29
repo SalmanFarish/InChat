@@ -137,7 +137,8 @@ function validateEnqueueBody(body, senderUid) {
     "senderDeviceId",
   ];
 
-  if (!exactKeys(body, fields)) {
+  const fieldsWithSequence = [...fields, "senderSequence"];
+  if (!exactKeys(body, fields) && !exactKeys(body, fieldsWithSequence)) {
     return { error: failure(400, "Encrypted mailbox request has missing or unexpected fields.") };
   }
 
@@ -149,6 +150,7 @@ function validateEnqueueBody(body, senderUid) {
     !DEVICE_PATTERN.test(recipientDeviceId || "") ||
     !MESSAGE_PATTERN.test(messageId || "") ||
     !DELIVERY_PATTERN.test(deliveryId || "") ||
+    (body.senderSequence !== undefined && (!Number.isSafeInteger(body.senderSequence) || body.senderSequence < 1)) ||
     typeof body.conversationId !== "string" ||
     body.conversationId.length < 1 ||
     body.conversationId.length > 257
@@ -186,6 +188,7 @@ function validateEnqueueBody(body, senderUid) {
       envelope: body.envelope,
       conversationType: body.conversationType,
       conversationId: body.conversationId,
+      ...(body.senderSequence === undefined ? {} : { senderSequence: body.senderSequence }),
       ...(isGroup ? {
         groupId: body.groupId,
         membershipEpoch: body.membershipEpoch,
@@ -530,7 +533,11 @@ function immutableFieldsMatch(existing, incoming) {
     "conversation_id", "conversation_peer_user_id", "group_id",
     "membership_epoch", "envelope_sha256",
   ];
-  return names.every((name) => (existing[name] ?? null) === (incoming[name] ?? null));
+  const stableFieldsMatch = names.every((name) => (existing[name] ?? null) === (incoming[name] ?? null));
+  const existingSequence = Number(existing.sender_sequence ?? 0);
+  const incomingSequence = Number(incoming.sender_sequence ?? 0);
+  return stableFieldsMatch &&
+    (existingSequence === 0 || incomingSequence === 0 || existingSequence === incomingSequence);
 }
 
 async function sha256Hex(value) {
@@ -563,6 +570,7 @@ export class OlmDeviceMailboxDurableObject {
         message_id TEXT NOT NULL,
         sender_uid TEXT NOT NULL,
         sender_device_id TEXT NOT NULL,
+        sender_sequence INTEGER NOT NULL DEFAULT 0,
         recipient_uid TEXT NOT NULL,
         recipient_device_id TEXT NOT NULL,
         conversation_type TEXT NOT NULL,
@@ -603,6 +611,10 @@ export class OlmDeviceMailboxDurableObject {
       );
       INSERT OR IGNORE INTO mailbox_state (id, retired) VALUES (1, 0);
     `);
+    const deliveryColumns = this.sql.exec("PRAGMA table_info(deliveries)").toArray();
+    if (!deliveryColumns.some((column) => column.name === "sender_sequence")) {
+      this.sql.exec("ALTER TABLE deliveries ADD COLUMN sender_sequence INTEGER NOT NULL DEFAULT 0");
+    }
   }
 
   async fetch(request) {
@@ -669,13 +681,13 @@ export class OlmDeviceMailboxDurableObject {
       "acceptedAt", "conversationId", "conversationPeerUserId",
       "conversationType", "deliveryId", "envelope", "groupId",
       "membershipEpoch", "messageId", "recipientDeviceId", "recipientUid",
-      "retentionMillis", "senderDeviceId", "senderUid",
+      "retentionMillis", "senderDeviceId", "senderSequence", "senderUid",
     ];
     const isGroup = body.conversationType === "group";
     const expectedFields = isGroup ?
       allowed.filter((key) => key !== "conversationPeerUserId") :
       allowed.filter((key) => key !== "groupId" && key !== "membershipEpoch");
-    if (!exactKeys(body, expectedFields)) {
+    if (!exactKeys(body, expectedFields) && !exactKeys(body, expectedFields.filter((key) => key !== "senderSequence"))) {
       return failure(400, "Mailbox delivery has missing or unexpected fields.");
     }
     const { uid, deviceId } = this.identity;
@@ -690,12 +702,12 @@ export class OlmDeviceMailboxDurableObject {
       !DEVICE_PATTERN.test(body.senderDeviceId || "") ||
       !MESSAGE_PATTERN.test(body.messageId || "") ||
       !DELIVERY_PATTERN.test(body.deliveryId || "") ||
+      (body.senderSequence !== undefined && (!Number.isSafeInteger(body.senderSequence) || body.senderSequence < 1)) ||
       !validateEnvelope(body.envelope, body.senderDeviceId, deviceId)
     ) return failure(400, "Mailbox delivery identity or envelope is invalid.");
 
     if (isGroup) {
-      if (!exactKeys(body, allowed.filter((key) => key !== "conversationPeerUserId")) ||
-          !GROUP_PATTERN.test(body.groupId || "") ||
+      if (!GROUP_PATTERN.test(body.groupId || "") ||
           body.groupId !== body.conversationId ||
           !Number.isSafeInteger(body.membershipEpoch) ||
           body.membershipEpoch < 1) {
@@ -703,8 +715,6 @@ export class OlmDeviceMailboxDurableObject {
       }
     } else if (
       body.conversationType !== "direct" ||
-      !exactKeys(body, allowed.filter((key) =>
-        key !== "groupId" && key !== "membershipEpoch")) ||
       !UID_PATTERN.test(body.conversationPeerUserId || "") ||
       body.conversationPeerUserId === body.senderUid ||
       ![body.senderUid, body.conversationPeerUserId].includes(uid) ||
@@ -724,6 +734,7 @@ export class OlmDeviceMailboxDurableObject {
       message_id: body.messageId,
       sender_uid: body.senderUid,
       sender_device_id: body.senderDeviceId,
+      sender_sequence: body.senderSequence ?? 0,
       recipient_uid: uid,
       recipient_device_id: deviceId,
       conversation_type: body.conversationType,
@@ -754,6 +765,13 @@ export class OlmDeviceMailboxDurableObject {
       ).toArray()[0];
       if (existing) {
         if (!immutableFieldsMatch(existing, incoming)) return { status: "conflict" };
+        if (Number(existing.sender_sequence ?? 0) === 0 && incoming.sender_sequence > 0) {
+          this.sql.exec(
+            "UPDATE deliveries SET sender_sequence = ? WHERE delivery_id = ? AND sender_sequence = 0",
+            incoming.sender_sequence,
+            incoming.delivery_id,
+          );
+        }
         if (existing.status === "expired") return { status: "expired" };
         if (existing.status === "acked") {
           // The sender deliberately deletes a received ACK before persisting
@@ -807,14 +825,15 @@ export class OlmDeviceMailboxDurableObject {
 
       this.sql.exec(
         "INSERT INTO deliveries (" +
-          "delivery_id,message_id,sender_uid,sender_device_id,recipient_uid,recipient_device_id," +
+          "delivery_id,message_id,sender_uid,sender_device_id,sender_sequence,recipient_uid,recipient_device_id," +
           "conversation_type,conversation_id,conversation_peer_user_id,group_id,membership_epoch," +
           "envelope,envelope_sha256,created_at,expires_at,cleanup_at,byte_size,status" +
-        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         incoming.delivery_id,
         incoming.message_id,
         incoming.sender_uid,
         incoming.sender_device_id,
+        incoming.sender_sequence,
         incoming.recipient_uid,
         incoming.recipient_device_id,
         incoming.conversation_type,
@@ -856,7 +875,7 @@ export class OlmDeviceMailboxDurableObject {
     if (cursor.error) return cursor.error;
     const now = Date.now();
     const rows = this.sql.exec(
-      "SELECT seq,delivery_id,message_id,sender_uid,sender_device_id,envelope," +
+      "SELECT seq,delivery_id,message_id,sender_uid,sender_device_id,sender_sequence,envelope," +
         "conversation_type,conversation_id,conversation_peer_user_id,group_id,membership_epoch " +
         "FROM deliveries WHERE status IN ('pending','acknowledged') AND expires_at > ? AND seq > ? " +
         "ORDER BY seq ASC LIMIT ?",
@@ -872,6 +891,7 @@ export class OlmDeviceMailboxDurableObject {
         senderUid: row.sender_uid,
         senderDeviceId: row.sender_device_id,
         messageId: row.message_id,
+        ...(Number(row.sender_sequence) > 0 ? { senderSequence: row.sender_sequence } : {}),
         envelope: row.envelope,
         conversationType: row.conversation_type,
         conversationId: row.conversation_id,
