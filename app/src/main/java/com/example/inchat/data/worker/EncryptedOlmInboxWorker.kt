@@ -241,7 +241,11 @@ internal object EncryptedOlmInboxPipeline {
             EncryptedOlmAuthScopeDecision.WAIT_FOR_AUTH -> return EncryptedOlmInboxExecutionResult.SUCCESS
             EncryptedOlmAuthScopeDecision.RETIRE_STALE_SCOPE -> {
                 Log.i(TAG, "Retiring encrypted inbox polling after the signed-in account changed.")
-                cancel(appContext, ownerUserId, recipientDeviceId)
+                EncryptedOlmInboxWorker.cancel(
+                    context = appContext,
+                    ownerUserId = ownerUserId,
+                    recipientDeviceId = recipientDeviceId,
+                )
                 return EncryptedOlmInboxExecutionResult.SUCCESS
             }
             EncryptedOlmAuthScopeDecision.CHECK_DEVICE -> Unit
@@ -275,7 +279,11 @@ internal object EncryptedOlmInboxPipeline {
             }
             EncryptedOlmDeviceScopeAction.RETIRE -> {
                 Log.i(TAG, "Retiring encrypted inbox polling for a missing or inactive device identity.")
-                cancel(appContext, ownerUserId, recipientDeviceId)
+                EncryptedOlmInboxWorker.cancel(
+                    context = appContext,
+                    ownerUserId = ownerUserId,
+                    recipientDeviceId = recipientDeviceId,
+                )
                 return EncryptedOlmInboxExecutionResult.SUCCESS
             }
             EncryptedOlmDeviceScopeAction.CONTINUE -> Unit
