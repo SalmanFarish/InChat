@@ -118,7 +118,7 @@ internal object EncryptedOlmForegroundAcknowledgementProcessor {
         result
     }
 
-    private suspend fun confirmAcknowledgedInitialDirectSession(
+    internal suspend fun confirmAcknowledgedInitialDirectSession(
         context: Context,
         ownerUserId: String,
         senderDeviceId: String,
