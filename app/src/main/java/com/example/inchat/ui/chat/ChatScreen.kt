@@ -378,7 +378,7 @@ fun ChatScreen(
             onDeleteForMe = {
                 messageForActions = null
                 chatViewModel.deleteMessagesForMe(setOf(message.id)) { success, error ->
-                    if (!success) actionMessage = error ?: "Could not delete message for you."
+                    if (!success) actionMessage = error ?: "We could not delete this message for you. Please try again."
                 }
             },
 
@@ -388,7 +388,7 @@ fun ChatScreen(
                     messageIds = setOf(message.id),
                     currentUserId = currentUserId
                 ) { success, error ->
-                    if (!success) actionMessage = error ?: "Could not delete message for everyone."
+                    if (!success) actionMessage = error ?: "We could not delete this message for everyone. Please try again."
                 }
             },
 
@@ -718,8 +718,8 @@ fun ChatScreen(
                     .padding(innerPadding)
             ) {
                 ChatConversationLoadingState(
-                    title = "Opening conversation",
-                    description = "Getting your messages ready"
+                    title = "Opening chat",
+                    description = "Loading your messages"
                 )
             }
         }
@@ -727,14 +727,14 @@ fun ChatScreen(
     if (showClearChatConfirmation) {
         ClearChatConfirmationDialog(
             title = "Clear chat?",
-            description = "This removes the conversation history from your view only. The other participant will keep their messages.",
+            description = "This will clear the messages from your chat only. The other person will still see them.",
             onConfirm = {
                 showClearChatConfirmation = false
                 chatViewModel.clearChatForMe { success, error ->
                     if (success) {
-                        actionMessage = "Chat cleared for you"
+                        actionMessage = "Your chat has been cleared."
                     } else {
-                        actionMessage = error ?: "Could not clear chat."
+                        actionMessage = error ?: "We could not clear your chat. Please try again."
                     }
                 }
             },
@@ -744,8 +744,8 @@ fun ChatScreen(
 
     if (showDeleteSelectedForMeConfirmation) {
         InChatActionDialog(
-            title = "Delete selected messages for you?",
-            description = "These messages will disappear only from your chat. Other participants will keep them.",
+            title = "Delete these messages for you?",
+            description = "These messages will be deleted from your chat only. Other people will still see them.",
             titleIcon = Icons.Outlined.DeleteSweep,
             confirmLabel = "Delete for me",
             confirmIcon = Icons.Outlined.DeleteSweep,
@@ -754,7 +754,7 @@ fun ChatScreen(
                 val ids = selectedMessageIds
                 chatViewModel.deleteMessagesForMe(ids) { success, error ->
                     selectedMessageIds = emptySet()
-                    if (!success) actionMessage = error ?: "Could not delete selected messages."
+                    if (!success) actionMessage = error ?: "We could not delete the selected messages. Please try again."
                 }
             },
             onDismiss = { showDeleteSelectedForMeConfirmation = false }
@@ -763,8 +763,8 @@ fun ChatScreen(
 
     if (showDeleteSelectedForEveryoneConfirmation) {
         InChatActionDialog(
-            title = "Delete selected messages?",
-            description = "These messages will be removed for every participant. This cannot be undone.",
+            title = "Delete these messages for everyone?",
+            description = "These messages will be deleted for everyone. You cannot undo this.",
             titleIcon = Icons.Outlined.DeleteSweep,
             confirmLabel = "Delete for everyone",
             confirmIcon = Icons.Outlined.DeleteSweep,
@@ -773,7 +773,7 @@ fun ChatScreen(
                 val ids = selectedMessageIds
                 chatViewModel.deleteMessagesForEveryone(ids, currentUserId) { success, error ->
                     selectedMessageIds = emptySet()
-                    if (!success) actionMessage = error ?: "Could not delete selected messages."
+                    if (!success) actionMessage = error ?: "We could not delete the selected messages. Please try again."
                 }
             },
             onDismiss = { showDeleteSelectedForEveryoneConfirmation = false }
