@@ -2034,6 +2034,7 @@ private fun ConversationItem(
     // Firebase inbox metadata remains a non-sensitive fallback for uncached messages.
     val previewText = visibleLocalPreview?.text ?: conversation.safeInboxPreview()
 
+    val isContextMenuFocused = showActions && !isSelectionMode
     val contextDimAlpha by animateFloatAsState(
         targetValue = if (isContextMenuOpen && !isContextMenuFocused && !isSelectionMode) {
             0.48f
