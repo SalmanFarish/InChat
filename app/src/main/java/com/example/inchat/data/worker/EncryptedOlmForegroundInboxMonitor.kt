@@ -35,6 +35,7 @@ internal object EncryptedOlmForegroundInboxMonitor {
     private var reference: DatabaseReference? = null
     private var listener: ChildEventListener? = null
     private var wakeJob: Job? = null
+    private var wakeAgain = false
     private var reconnectJob: Job? = null
     private var reconnectFailureCount = 0
 
@@ -109,17 +110,55 @@ internal object EncryptedOlmForegroundInboxMonitor {
                 reconnectFailureCount = 0
 
                 // Firebase replays existing children individually on attach.
-                // Coalesce that initial burst and rapid sends into one inbox pass.
-                if (wakeJob?.isActive == true) return
+                // Coalesce that initial burst and remember changes that arrive
+                // while a pass is already processing its previous mailbox snapshot.
+                if (wakeJob?.isActive == true) {
+                    wakeAgain = true
+                    return
+                }
+                wakeAgain = false
                 wakeJob = scope.launch {
-                    delay(100L)
-                    if (foreground &&
-                        ownerUserId == uid &&
-                        deviceId == localDeviceId &&
-                        FirebaseAuth.getInstance().currentUser?.uid == uid
-                    ) {
-                        EncryptedOlmInboxWorker.wake(context, uid, localDeviceId)
-                    }
+                    do {
+                        wakeAgain = false
+                        delay(100L)
+                        if (!isForegroundInboxWakeInScope(
+                                isForeground = foreground,
+                                activeOwnerUserId = ownerUserId,
+                                expectedOwnerUserId = uid,
+                                activeDeviceId = deviceId,
+                                expectedDeviceId = localDeviceId,
+                                authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
+                            )
+                        ) {
+                            return@launch
+                        }
+
+                        // Run the exact same durable receive/decrypt/Room-commit
+                        // pipeline as WorkManager, directly in this foreground
+                        // process. The shared pipeline mutex serializes both entry
+                        // points so the native Olm receive ratchet is never advanced
+                        // concurrently by the listener and a recovery worker.
+                        val result = EncryptedOlmInboxPipeline.run(
+                            context = context,
+                            ownerUserId = uid,
+                            recipientDeviceId = localDeviceId,
+                        )
+                        if (result != EncryptedOlmInboxExecutionResult.SUCCESS) {
+                            Log.w(
+                                "InChatInboxMonitor",
+                                "Foreground encrypted inbox pass did not complete cleanly; handing recovery to WorkManager.",
+                            )
+                            EncryptedOlmInboxWorker.wake(context, uid, localDeviceId)
+                            return@launch
+                        }
+                    } while (wakeAgain && isForegroundInboxWakeInScope(
+                            isForeground = foreground,
+                            activeOwnerUserId = ownerUserId,
+                            expectedOwnerUserId = uid,
+                            activeDeviceId = deviceId,
+                            expectedDeviceId = localDeviceId,
+                            authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
+                        ))
                 }
             }
 
@@ -174,6 +213,7 @@ internal object EncryptedOlmForegroundInboxMonitor {
         reconnectFailureCount = 0
         wakeJob?.cancel()
         wakeJob = null
+        wakeAgain = false
         val activeReference = reference
         val activeListener = listener
         if (activeReference != null && activeListener != null) {
