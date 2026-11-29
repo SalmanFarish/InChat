@@ -71,7 +71,7 @@ internal object AppUpdateRepository {
                 readTimeout = 20_000
                 setRequestProperty("Accept", "application/vnd.github+json")
                 setRequestProperty("User-Agent", "InChat-Android-Updater")
-                setRequestProperty("X-GitHub-Api-Version", "2022-11-28")
+                setRequestProperty("X-GitHub-Api-Version", "2026-03-10")
                 instanceFollowRedirects = true
             }
 
