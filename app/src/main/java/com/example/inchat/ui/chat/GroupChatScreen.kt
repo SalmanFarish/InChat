@@ -53,6 +53,10 @@ import com.example.inchat.crypto.EncryptedMessageContentCodec
 import com.example.inchat.ui.theme.Black
 import com.example.inchat.ui.theme.GoogleSansFlex
 import com.example.inchat.ui.components.InChatActionDialog
+import com.example.inchat.data.repository.UserRepository
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 
 @OptIn(
     ExperimentalMaterial3Api::class
@@ -87,6 +91,41 @@ fun GroupChatScreen(
     val messages by groupViewModel.messages.collectAsState()
     val encryptedMessages by groupViewModel.encryptedMessages.collectAsState()
     val pendingEncryptedMessages by groupViewModel.pendingEncryptedMessages.collectAsState()
+
+    // Encrypted history stores sender IDs, so resolve each group member once
+    // and show a readable name instead of exposing the raw account ID.
+    val userRepository = remember { UserRepository() }
+    var groupMemberNames by remember(groupId) {
+        mutableStateOf<Map<String, String>>(emptyMap())
+    }
+
+    LaunchedEffect(groupId, group?.members?.keys, currentUserId) {
+        val memberIds = group?.members?.keys
+            .orEmpty()
+            .filter { it.isNotBlank() && it != currentUserId }
+            .distinct()
+        val resolvedNames = mutableMapOf<String, String>()
+
+        memberIds.chunked(6).forEach { batch ->
+            val resolvedBatch = coroutineScope {
+                batch.map { memberId ->
+                    async {
+                        memberId to userRepository.getUserByIdFast(memberId)
+                    }
+                }.awaitAll()
+            }
+            resolvedBatch.forEach { (memberId, user) ->
+                resolvedNames[memberId] = user?.displayName
+                    ?.trim()
+                    ?.takeIf(String::isNotBlank)
+                    ?: user?.username
+                        ?.trim()
+                        ?.takeIf(String::isNotBlank)
+                    ?: "Group member"
+            }
+        }
+        groupMemberNames = resolvedNames
+    }
     val encryptedMessageIds = remember(messages, encryptedMessages, pendingEncryptedMessages) {
         val legacyIds = messages.mapTo(mutableSetOf()) { it.id }
         buildSet {
@@ -98,7 +137,14 @@ fun GroupChatScreen(
             }
         }
     }
-    val displayMessages = remember(messages, encryptedMessages, pendingEncryptedMessages) {
+    val displayMessages = remember(
+        messages,
+        encryptedMessages,
+        pendingEncryptedMessages,
+        groupMemberNames,
+        currentUserId,
+        currentNickname
+    ) {
         val legacyIds = messages.mapTo(mutableSetOf()) { it.id }
         val committedEncryptedIds = encryptedMessages.mapTo(mutableSetOf()) { it.messageId }
         val encryptedRows = encryptedMessages
@@ -107,7 +153,13 @@ fun GroupChatScreen(
                 Message(
                     id = encrypted.messageId,
                     senderId = encrypted.senderUserId,
-                    senderNickname = "🔒 ${encrypted.senderUserId}",
+                    senderNickname = "🔒 " + (
+                        if (encrypted.senderUserId == currentUserId) {
+                            currentNickname
+                        } else {
+                            groupMemberNames[encrypted.senderUserId] ?: "Group member"
+                        }
+                    ),
                     text = EncryptedMessageContentCodec.decode(encrypted.text).text,
                     timestamp = encrypted.sentAtMillis,
                     replyTo = EncryptedMessageContentCodec.decode(encrypted.text).replyTo,
