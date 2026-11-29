@@ -42,6 +42,7 @@ import androidx.core.content.FileProvider
 import com.example.inchat.update.AppUpdateCheckResult
 import com.example.inchat.update.AppUpdateRepository
 import com.example.inchat.update.AvailableAppUpdate
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -81,6 +82,8 @@ fun AppUpdateScreen(
             actionMessage = null
             try {
                 result = AppUpdateRepository.checkForUpdate(context)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (failure: Exception) {
                 checkError = failure.message ?: "We could not check for updates. Please try again."
             } finally {
@@ -101,6 +104,8 @@ fun AppUpdateScreen(
                     }
                 }
                 actionMessage = "The download is verified and ready to install."
+            } catch (cancelled: CancellationException) {
+                throw cancelled
             } catch (failure: Exception) {
                 downloadedApk = null
                 actionMessage = failure.message
