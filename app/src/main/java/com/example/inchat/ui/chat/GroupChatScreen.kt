@@ -20,7 +20,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.outlined.DeleteSweep
 import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -29,7 +28,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -535,57 +533,47 @@ fun GroupChatScreen(
             )
         }
 
-            if (showDeleteSelectedForMeConfirmation) {
-            AlertDialog(
-                onDismissRequest = { showDeleteSelectedForMeConfirmation = false },
-                title = { Text("Delete these messages for you?") },
-                text = {
-                    Text("These messages will be deleted from your chat only. Other group members will still see them.")
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            showDeleteSelectedForMeConfirmation = false
-                            val ids = selectedMessageIds
-                            groupViewModel.deleteMessagesForMe(ids) { success, error ->
-                                selectedMessageIds = emptySet()
-                                if (!success) actionMessage = error ?: "We could not delete the selected messages. Please try again."
-                            }
+        if (showDeleteSelectedForMeConfirmation) {
+            InChatActionDialog(
+                title = "Delete these messages for you?",
+                description = "These messages will be deleted from your chat only. Other group members will still see them.",
+                titleIcon = Icons.Outlined.DeleteSweep,
+                confirmLabel = "Delete for me",
+                confirmIcon = Icons.Outlined.DeleteSweep,
+                onConfirm = {
+                    showDeleteSelectedForMeConfirmation = false
+                    val ids = selectedMessageIds
+                    groupViewModel.deleteMessagesForMe(ids) { success, error ->
+                        selectedMessageIds = emptySet()
+                        if (!success) {
+                            actionMessage = error
+                                ?: "We could not delete the selected messages. Please try again."
                         }
-                    ) { Text("Delete for me", color = MaterialTheme.colorScheme.error) }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showDeleteSelectedForMeConfirmation = false }) {
-                        Text("Cancel")
                     }
-                }
+                },
+                onDismiss = { showDeleteSelectedForMeConfirmation = false }
             )
         }
 
-    if (showDeleteSelectedForEveryoneConfirmation) {
-            AlertDialog(
-                onDismissRequest = { showDeleteSelectedForEveryoneConfirmation = false },
-                title = { Text("Delete these messages for everyone?") },
-                text = {
-                    Text("These messages will be deleted for everyone in this group. You cannot undo this.")
-                },
-                confirmButton = {
-                    TextButton(
-                        onClick = {
-                            showDeleteSelectedForEveryoneConfirmation = false
-                            val ids = selectedMessageIds
-                            groupViewModel.deleteMessagesForEveryone(ids, currentUserId) { success, error ->
-                                selectedMessageIds = emptySet()
-                                if (!success) actionMessage = error ?: "We could not delete the selected messages. Please try again."
-                            }
+        if (showDeleteSelectedForEveryoneConfirmation) {
+            InChatActionDialog(
+                title = "Delete these messages for everyone?",
+                description = "These messages will be deleted for everyone in this group. You cannot undo this.",
+                titleIcon = Icons.Outlined.DeleteSweep,
+                confirmLabel = "Delete for everyone",
+                confirmIcon = Icons.Outlined.DeleteSweep,
+                onConfirm = {
+                    showDeleteSelectedForEveryoneConfirmation = false
+                    val ids = selectedMessageIds
+                    groupViewModel.deleteMessagesForEveryone(ids, currentUserId) { success, error ->
+                        selectedMessageIds = emptySet()
+                        if (!success) {
+                            actionMessage = error
+                                ?: "We could not delete the selected messages. Please try again."
                         }
-                    ) { Text("Delete for everyone", color = MaterialTheme.colorScheme.error) }
-                },
-                dismissButton = {
-                    TextButton(onClick = { showDeleteSelectedForEveryoneConfirmation = false }) {
-                        Text("Cancel")
                     }
-                }
+                },
+                onDismiss = { showDeleteSelectedForEveryoneConfirmation = false }
             )
         }
     }
