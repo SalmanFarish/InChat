@@ -73,12 +73,10 @@ class EncryptedOlmInboxWorker(
         }
 
     companion object {
-        private const val TAG = "EncryptedOlmInbox"
         private const val KEY_OWNER_USER_ID = "owner_user_id"
         private const val KEY_RECIPIENT_DEVICE_ID = "recipient_device_id"
         private const val KEY_WAKE_RECEIVED_AT = "wake_received_at_millis"
         private const val PERIODIC_INTERVAL_MINUTES = 15L
-        private const val MAX_NOTIFICATION_BATCH_SIZE = 50
         private const val WORK_TAG = "encrypted_olm_inbox"
         private val USER_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,128}")
         private val DEVICE_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,64}")
