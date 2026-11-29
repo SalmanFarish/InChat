@@ -15,7 +15,7 @@ import org.junit.Test
 
 class RoomOlmDeliveryQueueStoreTest {
     @Test
-    fun messageScopedClaimDoesNotLeaseAnotherMessageFromTheSameDeviceQueue() {
+    fun messageScopedClaimCannotSkipEarlierUnacceptedCiphertextForSameDevice() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val name = "olm-queue-message-scoped-claim-test.db"
         context.deleteDatabase(name)
@@ -25,8 +25,8 @@ class RoomOlmDeliveryQueueStoreTest {
             val queue = OlmDeliveryQueue(
                 RoomOlmDeliveryQueueStore(database, database.olmDeliveryQueueDao()),
             )
-            queue.enqueue("alice", "sender-device", "foreground-message", listOf(prepared("device-foreground")))
-            queue.enqueue("alice", "sender-device", "unrelated-message", listOf(prepared("device-unrelated")))
+            queue.enqueue("alice", "sender-device", "foreground-message", listOf(prepared("device-shared")))
+            queue.enqueue("alice", "sender-device", "unrelated-message", listOf(prepared("device-shared")))
 
             val foreground = queue.claimNext(
                 ownerUserId = "alice",
@@ -35,11 +35,23 @@ class RoomOlmDeliveryQueueStoreTest {
                 messageId = "foreground-message",
             )
             assertEquals("foreground-message", foreground?.messageId)
+            assertEquals(1L, foreground?.senderSequence)
             assertEquals(OlmDeliveryStatus.IN_FLIGHT, foreground?.status)
 
-            val background = queue.claimNext("alice", "sender-device", 10_000L)
-            assertEquals("unrelated-message", background?.messageId)
-            assertEquals(OlmDeliveryStatus.IN_FLIGHT, background?.status)
+            // A message-scoped foreground worker cannot bypass the earlier
+            // ciphertext while relay acceptance is still unknown.
+            assertNull(queue.claimNext("alice", "sender-device", 10_000L))
+
+            assertTrue(queue.markUploaded(requireNotNull(foreground), 10_000L))
+            val next = queue.claimNext(
+                ownerUserId = "alice",
+                senderDeviceId = "sender-device",
+                nowMillis = 10_001L,
+                messageId = "unrelated-message",
+            )
+            assertEquals("unrelated-message", next?.messageId)
+            assertEquals(2L, next?.senderSequence)
+            assertEquals(OlmDeliveryStatus.IN_FLIGHT, next?.status)
         } finally {
             database.close()
             context.deleteDatabase(name)
