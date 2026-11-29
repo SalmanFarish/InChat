@@ -92,19 +92,24 @@ fun GroupChatScreen(
     val encryptedMessages by groupViewModel.encryptedMessages.collectAsState()
     val pendingEncryptedMessages by groupViewModel.pendingEncryptedMessages.collectAsState()
 
-    // Encrypted history stores sender IDs, so resolve each group member once
-    // and show a readable name instead of exposing the raw account ID.
+    // Encrypted history stores sender IDs, so resolve only the senders
+    // present in this timeline and never expose raw account IDs in the UI.
     val userRepository = remember { UserRepository() }
+    val encryptedSenderIds = remember(encryptedMessages, pendingEncryptedMessages) {
+        (encryptedMessages.map { it.senderUserId } +
+            pendingEncryptedMessages.map { it.senderUserId })
+            .filter(String::isNotBlank)
+            .toSet()
+    }
     var groupMemberNames by remember(groupId) {
         mutableStateOf<Map<String, String>>(emptyMap())
     }
 
-    LaunchedEffect(groupId, group?.members?.keys, currentUserId) {
-        val memberIds = group?.members?.keys
-            .orEmpty()
-            .filter { it.isNotBlank() && it != currentUserId }
-            .distinct()
-        val resolvedNames = mutableMapOf<String, String>()
+    LaunchedEffect(groupId, group?.members?.keys, encryptedSenderIds, currentUserId) {
+        val memberIds = encryptedSenderIds
+            .filter { it != currentUserId && it in group?.members?.keys.orEmpty() }
+            .sorted()
+        groupMemberNames = emptyMap()
 
         memberIds.chunked(6).forEach { batch ->
             val resolvedBatch = coroutineScope {
@@ -114,17 +119,18 @@ fun GroupChatScreen(
                     }
                 }.awaitAll()
             }
-            resolvedBatch.forEach { (memberId, user) ->
-                resolvedNames[memberId] = user?.displayName
-                    ?.trim()
-                    ?.takeIf(String::isNotBlank)
-                    ?: user?.username
+            groupMemberNames = groupMemberNames + resolvedBatch.associate { (memberId, user) ->
+                memberId to (
+                    user?.displayName
                         ?.trim()
                         ?.takeIf(String::isNotBlank)
-                    ?: "Group member"
+                        ?: user?.username
+                            ?.trim()
+                            ?.takeIf(String::isNotBlank)
+                        ?: "Group member"
+                    )
             }
         }
-        groupMemberNames = resolvedNames
     }
     val encryptedMessageIds = remember(messages, encryptedMessages, pendingEncryptedMessages) {
         val legacyIds = messages.mapTo(mutableSetOf()) { it.id }
