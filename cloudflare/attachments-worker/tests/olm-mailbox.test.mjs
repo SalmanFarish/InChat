@@ -163,6 +163,7 @@ function apiEnqueueBody(overrides = {}) {
     conversationType: "direct",
     conversationId: "alice_bob",
     conversationPeerUserId: "bob",
+    senderSequence: 7,
     ...overrides,
   };
 }
