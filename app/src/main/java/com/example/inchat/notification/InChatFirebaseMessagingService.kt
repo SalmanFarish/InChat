@@ -13,6 +13,7 @@ import androidx.core.content.ContextCompat
 import com.example.inchat.MainActivity
 import com.example.inchat.data.worker.FcmTokenRegistrationWorker
 import com.example.inchat.data.worker.EncryptedOlmFcmWakeResolverWorker
+import com.example.inchat.data.worker.EncryptedOlmForegroundAcknowledgementMonitor
 import com.example.inchat.data.worker.EncryptedOlmForegroundInboxMonitor
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.messaging.FirebaseMessagingService
@@ -265,10 +266,14 @@ class InChatFirebaseMessagingService :
                     wakeReceivedAtMillis = receivedAtMillis,
                 )
             } else {
-                EncryptedOlmFcmWakeResolverWorker.scheduleAcknowledgement(
+                // Foreground app sessions can reconcile this ACK immediately,
+                // including Cloudflare ACKs which have no RTDB child event.
+                // The monitor also persists WorkManager recovery before returning.
+                EncryptedOlmForegroundAcknowledgementMonitor.wakeFromPush(
                     context = applicationContext,
-                    ownerUserId = uid,
+                    expectedOwnerUserId = uid,
                     expectedSenderDeviceId = expectedDeviceId,
+                    wakeReceivedAtMillis = receivedAtMillis,
                 )
             }
         }.onFailure { error ->
