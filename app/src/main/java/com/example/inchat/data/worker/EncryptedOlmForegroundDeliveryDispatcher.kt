@@ -44,6 +44,8 @@ internal object EncryptedOlmForegroundDeliveryDispatcher {
     private val DEVICE_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,64}")
     private val MESSAGE_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,128}")
     private const val GROUP_FOREGROUND_UPLOAD_WORKERS = 4
+    // Direct-message fan-out has the same per-device queue ordering guarantees.
+    private const val DIRECT_FOREGROUND_UPLOAD_WORKERS = 4
     // FCM dispatch runs independently of the relay upload. A durable WorkManager wake
     // is queued first so process death cannot discard the notification attempt.
     private val immediateWakeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -166,7 +168,7 @@ internal object EncryptedOlmForegroundDeliveryDispatcher {
         )
         val groupMetadataStore = database.olmGroupKeyDistributionMetadataStore()
 
-        return OlmDeliveryWorkerRunner(
+        val runner = OlmDeliveryWorkerRunner(
             queue = queue,
             transport = transport,
             senderUserId = ownerUserId,
@@ -237,14 +239,31 @@ internal object EncryptedOlmForegroundDeliveryDispatcher {
             onTiming = { stage, durationMillis ->
                 Log.i(TAG, "Foreground encrypted $stage duration ms=$durationMillis")
             },
-        ).run().also { result ->
-            Log.i(
-                TAG,
-                "Foreground encrypted delivery pass completed: message=$messageId, " +
-                    "uploaded=${result.uploaded}, retryRequired=${result.retryRequired}, " +
-                    "pushDispatchFailures=${result.notificationDispatchFailures}",
-            )
+        )
+
+        // Each target device is an independent relay stream. Room leases prevent
+        // duplicate claims, while the senderSequence predecessor guard keeps
+        // each individual device's ciphertext strictly ordered.
+        val workerResults = coroutineScope {
+            List(DIRECT_FOREGROUND_UPLOAD_WORKERS) {
+                async(Dispatchers.IO) { runner.run() }
+            }.awaitAll()
         }
+        val result = OlmDeliveryWorkerRunResult(
+            uploaded = workerResults.sumOf { it.uploaded },
+            acknowledged = workerResults.sumOf { it.acknowledged },
+            unmatchedAcknowledgements = workerResults.sumOf { it.unmatchedAcknowledgements },
+            retryRequired = workerResults.any { it.retryRequired },
+            followUpRequired = workerResults.any { it.followUpRequired },
+            notificationDispatchFailures = workerResults.sumOf { it.notificationDispatchFailures },
+        )
+        Log.i(
+            TAG,
+            "Foreground encrypted delivery pass completed: message=$messageId, " +
+                "uploaded=${result.uploaded}, retryRequired=${result.retryRequired}, " +
+                "pushDispatchFailures=${result.notificationDispatchFailures}",
+        )
+        return result
     }
 
     /** Foreground upload for one durable group-key distribution; ACKs remain with WorkManager. */
