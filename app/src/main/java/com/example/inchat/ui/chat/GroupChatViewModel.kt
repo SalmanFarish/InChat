@@ -17,6 +17,7 @@ import com.example.inchat.data.model.Group
 import com.example.inchat.data.model.Message
 import com.example.inchat.data.model.ReplyTo
 import com.example.inchat.data.repository.ChatRepository
+import com.example.inchat.data.repository.FirebaseServerClock
 import com.example.inchat.data.repository.CloudflareNotificationRepository
 import com.example.inchat.data.repository.GroupChatRepository
 import com.example.inchat.data.worker.EncryptedOlmDeviceWorkScheduler
@@ -689,7 +690,10 @@ class GroupChatViewModel : ViewModel() {
             onResult(false, "Could not generate message ID.")
             return
         }
-        val sentAtMillis = System.currentTimeMillis()
+        // All group participants compare read cursors against message timestamps.
+        // Use Firebase's shared server clock so device clock skew cannot make
+        // later messages look older than a member's previous read cursor.
+        val sentAtMillis = FirebaseServerClock.now()
         val replyTarget = _replyingTo.value?.let { message ->
             ReplyTo(
                 messageId = message.id,
