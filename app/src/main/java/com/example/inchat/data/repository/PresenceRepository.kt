@@ -8,9 +8,14 @@ import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ServerValue
 import com.google.firebase.database.ValueEventListener
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.launch
@@ -43,6 +48,8 @@ object PresenceRepository {
     private var sessionGeneration = 0L
     private var connectionAttemptGeneration = 0L
     private var connectionSetupInFlight = false
+    private var heartbeatJob: Job? = null
+    private val presenceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     /*
      * Presence is registered only while the app activity is foregrounded.
@@ -59,7 +66,7 @@ object PresenceRepository {
             return@callbackFlow
         }
 
-        var hasActiveConnection = false
+        var connectionTimestamps: List<Long> = emptyList()
         var lastSeen = 0L
         var onlineVisible = true
         var lastSeenVisible = true
@@ -75,10 +82,20 @@ object PresenceRepository {
         var lastSeenVisibilityListener: ValueEventListener? = null
         var connectionsRetryJob: Job? = null
         var lastSeenRetryJob: Job? = null
+        val freshnessJob = launch {
+            while (isActive) {
+                delay(PresenceConnectionPolicy.RECHECK_INTERVAL_MILLIS)
+                emitPresence()
+            }
+        }
         lateinit var attachConnectionsListener: () -> Unit
         lateinit var attachLastSeenListener: () -> Unit
 
         fun emitPresence() {
+            val hasActiveConnection = PresenceConnectionPolicy.hasActiveConnection(
+                heartbeatTimestamps = connectionTimestamps,
+                nowMillis = FirebaseServerClock.now()
+            )
             trySend(
                 Presence(
                     online = hasActiveConnection && onlineVisible,
@@ -112,15 +129,17 @@ object PresenceRepository {
                 val listener = object : ValueEventListener {
                     override fun onDataChange(snapshot: DataSnapshot) {
                         if (!isOwner) onlineVisible = true
-                        hasActiveConnection = snapshot.children.any {
-                            it.getValue(Boolean::class.java) == true
+                        // Numeric server timestamps are refreshed by each active device.
+                        // Legacy Boolean nodes are ignored because they have no reliable age.
+                        connectionTimestamps = snapshot.children.mapNotNull { child ->
+                            (child.value as? Number)?.toLong()
                         }
                         emitPresence()
                     }
 
                     override fun onCancelled(error: DatabaseError) {
                         connectionsListener = null
-                        hasActiveConnection = false
+                        connectionTimestamps = emptyList()
                         if (!isOwner) onlineVisible = false
                         emitPresence()
                         scheduleConnectionsRetry()
@@ -182,6 +201,7 @@ object PresenceRepository {
         }
 
         awaitClose {
+            freshnessJob.cancel()
             connectionsRetryJob?.cancel()
             lastSeenRetryJob?.cancel()
             connectionsListener?.let { connectionsRef.removeEventListener(it) }
@@ -269,6 +289,8 @@ object PresenceRepository {
                 if (sessionGeneration != sessionId || currentUid != uid) return
                 val connected = snapshot.getValue(Boolean::class.java) ?: false
                 if (!connected) {
+                    heartbeatJob?.cancel()
+                    heartbeatJob = null
                     connectionAttemptGeneration += 1L
                     connectionSetupInFlight = false
                     activeConnectionRef = null
@@ -305,9 +327,30 @@ object PresenceRepository {
 
                                 activeConnectionRef = connectionRef
                                 connectionSetupInFlight = false
-                                connectionRef.setValue(true)
+                                connectionRef.setValue(ServerValue.TIMESTAMP)
                                     .addOnSuccessListener {
-                                        if (!isCurrentAttempt()) connectionRef.removeValue()
+                                        if (!isCurrentAttempt()) {
+                                            connectionRef.removeValue()
+                                        } else {
+                                            heartbeatJob?.cancel()
+                                            heartbeatJob = presenceScope.launch {
+                                                while (isActive && isCurrentAttempt()) {
+                                                    delay(PresenceConnectionPolicy.HEARTBEAT_INTERVAL_MILLIS)
+                                                    if (!isCurrentAttempt()) break
+                                                    try {
+                                                        connectionRef.setValue(ServerValue.TIMESTAMP).await()
+                                                    } catch (cancelled: CancellationException) {
+                                                        throw cancelled
+                                                    } catch (error: Exception) {
+                                                        Log.w(
+                                                            "PresenceRepository",
+                                                            "Could not refresh presence heartbeat for $uid",
+                                                            error
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
                                     }
                                     .addOnFailureListener { error ->
                                         if (isCurrentAttempt()) {
@@ -339,6 +382,8 @@ object PresenceRepository {
     ) {
         sessionGeneration += 1L
         connectionAttemptGeneration += 1L
+        heartbeatJob?.cancel()
+        heartbeatJob = null
         connectionSetupInFlight = false
         val stoppedSession = sessionGeneration
 
