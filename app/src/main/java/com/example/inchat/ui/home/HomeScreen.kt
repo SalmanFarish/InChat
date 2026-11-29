@@ -7,7 +7,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
 import androidx.compose.animation.AnimatedVisibility
@@ -19,7 +18,6 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -2002,12 +2000,7 @@ private fun ConversationItem(
     }
 
     val hasUnread = conversation.unreadCount > 0L
-    val avatarBorderColor =
-        if (hasUnread) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
-        } else {
-            MaterialTheme.colorScheme.outline.copy(alpha = 0.72f)
-        }
+    val avatarBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.48f)
 
     // Worker metadata timestamps match the authenticated sentAtMillis value.
     // Use local plaintext only for the latest item (or a newer queued send).
@@ -2041,7 +2034,6 @@ private fun ConversationItem(
     // Firebase inbox metadata remains a non-sensitive fallback for uncached messages.
     val previewText = visibleLocalPreview?.text ?: conversation.safeInboxPreview()
 
-    val isContextMenuFocused = showActions && !isSelectionMode
     val contextDimAlpha by animateFloatAsState(
         targetValue = if (isContextMenuOpen && !isContextMenuFocused && !isSelectionMode) {
             0.48f
@@ -2051,18 +2043,11 @@ private fun ConversationItem(
         animationSpec = tween(175),
         label = "conversationContextDim"
     )
-    val rowElevation by animateDpAsState(
-        targetValue = if (isContextMenuFocused) 8.dp else 0.dp,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f),
-        label = "conversationContextElevation"
-    )
+    // Keep context-menu focus visually quiet; reserve the green treatment
+    // for explicit multi-selection.
     val rowSurfaceColor by animateColorAsState(
-        targetValue = if (isContextMenuFocused) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.64f)
-        } else if (isSelected) {
+        targetValue = if (isSelected) {
             MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.34f)
-        } else if (hasUnread) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.24f)
         } else {
             MaterialTheme.colorScheme.surface
         },
@@ -2070,12 +2055,8 @@ private fun ConversationItem(
         label = "conversationSelectionSurface"
     )
     val rowBorderColor by animateColorAsState(
-        targetValue = if (isContextMenuFocused) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.96f)
-        } else if (isSelected) {
+        targetValue = if (isSelected) {
             MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
-        } else if (hasUnread) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.38f)
         } else {
             MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.68f)
         },
@@ -2091,17 +2072,17 @@ private fun ConversationItem(
                 .padding(horizontal = 16.dp, vertical = 3.dp)
                 .combinedClickable(
                     interactionSource = null,
-                    indication = LocalIndication.current,
+                    indication = null,
                     onClick = onClick,
                     onLongClick = onLongClick
                 ),
             shape = RoundedCornerShape(18.dp),
             color = rowSurfaceColor,
             border = BorderStroke(
-                width = if (isContextMenuFocused) 1.25.dp else 0.75.dp,
+                width = if (isSelected) 1.25.dp else 0.75.dp,
                 color = rowBorderColor
             ),
-            shadowElevation = rowElevation
+            shadowElevation = 0.dp
         ) {
             Row(
                 modifier = Modifier
@@ -2278,37 +2259,24 @@ private fun ConversationItem(
                         } else {
                             FontWeight.Normal
                         },
-                        color = if (hasUnread) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1
                     )
 
                     if (hasUnread) {
-                        Surface(
+                        Text(
+                            text = if (conversation.unreadCount > 99L) {
+                                "99+"
+                            } else {
+                                conversation.unreadCount.toString()
+                            },
                             modifier = Modifier.padding(top = 7.dp),
-                            shape = RoundedCornerShape(9.dp),
+                            fontFamily = GoogleSansFlex,
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary
-                        ) {
-                            Text(
-                                text = if (conversation.unreadCount > 99L) {
-                                    "99+"
-                                } else {
-                                    conversation.unreadCount.toString()
-                                },
-                                modifier = Modifier.padding(
-                                    horizontal = 7.dp,
-                                    vertical = 3.dp
-                                ),
-                                fontFamily = GoogleSansFlex,
-                                fontSize = 9.sp,
-                                lineHeight = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onPrimary
-                            )
-                        }
+                        )
                     }
                 }
             }
