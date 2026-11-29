@@ -96,6 +96,22 @@ internal object EncryptedOlmForegroundInboxMonitor {
         expectedOwnerUserId: String,
         wakeReceivedAtMillis: Long,
     ) {
+        // Persist a WorkManager recovery wake synchronously before the FCM
+        // service returns. If Android kills the process during foreground
+        // decryption, the durable mailbox is still picked up on restart.
+        runCatching {
+            EncryptedOlmFcmWakeResolverWorker.scheduleInbox(
+                context = context.applicationContext,
+                ownerUserId = expectedOwnerUserId,
+                wakeReceivedAtMillis = wakeReceivedAtMillis,
+            )
+        }.onFailure { error ->
+            Log.w("InChatInboxMonitor", "Could not persist FCM inbox recovery work.", error)
+        }
+
+        // In parallel, bypass WorkManager scheduling when this exact account and
+        // device are active in foreground. The pipeline mutex serializes this pass
+        // against the durable fallback if WorkManager starts first.
         scope.launch {
             val activeDeviceId = deviceId
             if (activeDeviceId != null && isForegroundInboxWakeInScope(
@@ -111,12 +127,6 @@ internal object EncryptedOlmForegroundInboxMonitor {
                     context = context.applicationContext,
                     expectedOwnerUserId = expectedOwnerUserId,
                     recipientDeviceId = activeDeviceId,
-                    wakeReceivedAtMillis = wakeReceivedAtMillis,
-                )
-            } else {
-                EncryptedOlmFcmWakeResolverWorker.scheduleInbox(
-                    context = context.applicationContext,
-                    ownerUserId = expectedOwnerUserId,
                     wakeReceivedAtMillis = wakeReceivedAtMillis,
                 )
             }
