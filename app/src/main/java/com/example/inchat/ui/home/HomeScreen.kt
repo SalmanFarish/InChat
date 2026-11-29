@@ -7,6 +7,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
 import androidx.compose.animation.AnimatedVisibility
@@ -191,6 +193,12 @@ fun HomeScreen(
 
     var selectedConversation by remember {
         mutableStateOf<Conversation?>(null)
+    }
+
+    // Shared across inbox rows so one pressed conversation can focus while
+    // every surrounding row animates into the softened background state.
+    var pressedConversationId by remember {
+        mutableStateOf<String?>(null)
     }
 
     var pendingDeleteConversation by remember {
@@ -566,6 +574,14 @@ fun HomeScreen(
                             isSelectionMode = homeSelectionMode,
                             isSelected = conversation.chatId in selectedChatIds,
                             isContextMenuOpen = selectedConversation != null && !homeSelectionMode,
+                            pressedConversationId = pressedConversationId,
+                            onPressedChange = { chatId, isPressed ->
+                                if (isPressed) {
+                                    if (!homeSelectionMode) pressedConversationId = chatId
+                                } else if (pressedConversationId == chatId) {
+                                    pressedConversationId = null
+                                }
+                            },
                             onSelectChat = {
                                 selectedConversation = null
                                 pendingDeleteConversation = null
@@ -688,6 +704,14 @@ fun HomeScreen(
                                     isSelectionMode = homeSelectionMode,
                                     isSelected = conversation.chatId in selectedChatIds,
                                     isContextMenuOpen = selectedConversation != null && !homeSelectionMode,
+                                    pressedConversationId = pressedConversationId,
+                                    onPressedChange = { chatId, isPressed ->
+                                        if (isPressed) {
+                                            if (!homeSelectionMode) pressedConversationId = chatId
+                                        } else if (pressedConversationId == chatId) {
+                                            pressedConversationId = null
+                                        }
+                                    },
                                     onSelectChat = {
                                         selectedConversation = null
                                         pendingDeleteConversation = null
@@ -1930,6 +1954,8 @@ private fun ConversationItem(
     onLongClick: () -> Unit,
     showActions: Boolean,
     isContextMenuOpen: Boolean,
+    pressedConversationId: String?,
+    onPressedChange: (String, Boolean) -> Unit,
     onDismissActions: () -> Unit,
     onToggleFavorite: () -> Unit,
     onTogglePin: () -> Unit,
@@ -2038,45 +2064,65 @@ private fun ConversationItem(
     val previewText = visibleLocalPreview?.text ?: conversation.safeInboxPreview()
 
     val isContextMenuFocused = showActions && !isSelectionMode
-    val isContextMenuBackground = isContextMenuOpen && !isContextMenuFocused && !isSelectionMode
+    val isPressedFocused = pressedConversationId == conversation.chatId && !isSelectionMode
+    val isContextMenuBackground =
+        (isContextMenuOpen || pressedConversationId != null) &&
+            !isContextMenuFocused &&
+            !isPressedFocused &&
+            !isSelectionMode
+
+    val interactionSource = remember(conversation.chatId) {
+        MutableInteractionSource()
+    }
+    val isRowPressed by interactionSource.collectIsPressedAsState()
+
+    LaunchedEffect(conversation.chatId, isRowPressed, isSelectionMode) {
+        onPressedChange(conversation.chatId, isRowPressed && !isSelectionMode)
+    }
+
     val contextDimAlpha by animateFloatAsState(
-        targetValue = if (isContextMenuBackground) 0.56f else 1f,
-        animationSpec = tween(190),
+        targetValue = if (isContextMenuBackground) 0.64f else 1f,
+        animationSpec = tween(durationMillis = 150),
         label = "conversationContextDim"
     )
     val contextBlurRadius by animateFloatAsState(
-        targetValue = if (isContextMenuBackground) 3.5f else 0f,
-        animationSpec = tween(190),
+        targetValue = if (isContextMenuBackground) 2.8f else 0f,
+        animationSpec = tween(durationMillis = 160),
         label = "conversationContextBlur"
     )
     val contextFocusScale by animateFloatAsState(
-        targetValue = if (isContextMenuFocused) 1.04f else 1f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 440f),
+        targetValue = when {
+            isContextMenuFocused -> 1.04f
+            isPressedFocused -> 1.026f
+            else -> 1f
+        },
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 520f),
         label = "conversationContextScale"
     )
-    // Keep context-menu focus visually quiet; reserve the green treatment
-    // for explicit multi-selection.
+
+    // Multi-selection uses a quiet neutral row treatment. The checkmark remains
+    // the explicit selected-state cue; avoid a green row halo or border.
     val rowSurfaceColor by animateColorAsState(
         targetValue = if (isSelected) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.34f)
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.34f)
         } else {
             MaterialTheme.colorScheme.surface
         },
-        animationSpec = tween(180),
+        animationSpec = tween(170),
         label = "conversationSelectionSurface"
     )
     val rowBorderColor by animateColorAsState(
-        targetValue = if (isSelected) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
-        } else {
-            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.68f)
-        },
-        animationSpec = tween(180),
+        targetValue = MaterialTheme.colorScheme.outlineVariant.copy(
+            alpha = if (isSelected) 0.82f else 0.68f
+        ),
+        animationSpec = tween(170),
         label = "conversationSelectionBorder"
     )
 
+    val isFocusedRow = isContextMenuFocused || isPressedFocused
+
     Box(
-        modifier = itemModifier.zIndex(if (isContextMenuFocused) 1f else 0f)
+        modifier = itemModifier.zIndex(if (isFocusedRow) 1f else 0f)
     ) {
         Surface(
             modifier = Modifier
@@ -2092,7 +2138,7 @@ private fun ConversationItem(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 3.dp)
                 .combinedClickable(
-                    interactionSource = null,
+                    interactionSource = interactionSource,
                     indication = null,
                     onClick = onClick,
                     onLongClick = onLongClick
@@ -2121,7 +2167,7 @@ private fun ConversationItem(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val selectorFill by animateColorAsState(
                             targetValue = if (isSelected) {
-                                MaterialTheme.colorScheme.primary
+                                MaterialTheme.colorScheme.surfaceVariant
                             } else {
                                 MaterialTheme.colorScheme.surface
                             },
@@ -2129,11 +2175,9 @@ private fun ConversationItem(
                             label = "conversationSelectorFill"
                         )
                         val selectorBorder by animateColorAsState(
-                            targetValue = if (isSelected) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.outline.copy(alpha = 0.82f)
-                            },
+                            targetValue = MaterialTheme.colorScheme.outline.copy(
+                                alpha = if (isSelected) 0.9f else 0.82f
+                            ),
                             animationSpec = tween(150),
                             label = "conversationSelectorBorder"
                         )
@@ -2161,7 +2205,7 @@ private fun ConversationItem(
                                         imageVector = Icons.Default.Check,
                                         contentDescription = "Selected",
                                         modifier = Modifier.size(15.dp),
-                                        tint = MaterialTheme.colorScheme.onPrimary
+                                        tint = MaterialTheme.colorScheme.primary
                                     )
                                 }
                             }
