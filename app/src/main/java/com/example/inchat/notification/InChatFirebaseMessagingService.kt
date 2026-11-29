@@ -13,6 +13,7 @@ import androidx.core.content.ContextCompat
 import com.example.inchat.MainActivity
 import com.example.inchat.data.worker.FcmTokenRegistrationWorker
 import com.example.inchat.data.worker.EncryptedOlmFcmWakeResolverWorker
+import com.example.inchat.data.worker.EncryptedOlmForegroundInboxMonitor
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.messaging.FirebaseMessagingService
 import com.google.firebase.messaging.RemoteMessage
@@ -177,9 +178,12 @@ class InChatFirebaseMessagingService :
                     wakeReceivedAtMillis = receivedAtMillis,
                 )
             } else {
-                EncryptedOlmFcmWakeResolverWorker.scheduleInbox(
+                // Cloudflare relays do not emit RTDB child events. Route their FCM
+                // wake through the same in-process foreground pipeline when this
+                // account/device is active; otherwise the monitor uses WorkManager.
+                EncryptedOlmForegroundInboxMonitor.wakeFromPush(
                     context = applicationContext,
-                    ownerUserId = uid,
+                    expectedOwnerUserId = uid,
                     wakeReceivedAtMillis = receivedAtMillis,
                 )
             }
