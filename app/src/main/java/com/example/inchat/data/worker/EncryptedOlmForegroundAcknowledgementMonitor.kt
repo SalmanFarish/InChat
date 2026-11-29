@@ -105,6 +105,7 @@ internal object EncryptedOlmForegroundAcknowledgementMonitor {
                     ownerUserId = expectedOwnerUserId,
                     senderDeviceId = expectedSenderDeviceId,
                     wakeReceivedAtMillis = wakeReceivedAtMillis,
+                    ensureWorkerFallback = false,
                 )
             }
         }
@@ -116,12 +117,26 @@ internal object EncryptedOlmForegroundAcknowledgementMonitor {
         ownerUserId: String,
         senderDeviceId: String,
         wakeReceivedAtMillis: Long = 0L,
+        ensureWorkerFallback: Boolean = true,
     ) {
         if (wakeJob?.isActive == true) {
             wakeAgain = true
             return
         }
         wakeAgain = false
+        if (ensureWorkerFallback) {
+            // Persist sender recovery before starting the cancellable foreground
+            // pass. This protects RTDB ACKs if the activity stops or the process dies.
+            runCatching {
+                EncryptedOlmDeliveryWorker.scheduleImmediate(
+                    context = context,
+                    ownerUserId = ownerUserId,
+                    senderDeviceId = senderDeviceId,
+                )
+            }.onFailure { error ->
+                Log.w(TAG, "Could not persist sender ACK recovery before foreground processing.", error)
+            }
+        }
         wakeJob = scope.launch {
             do {
                 wakeAgain = false
