@@ -74,13 +74,13 @@ beforeEach(async () => {
           onlineVisible: true,
           lastSeenVisible: true,
           lastSeen: 1000,
-          connections: { alicePhone: true },
+          connections: { alicePhone: Date.now() },
         },
         bob: {
           onlineVisible: true,
           lastSeenVisible: true,
           lastSeen: 1000,
-          connections: { bobPhone: true },
+          connections: { bobPhone: Date.now() },
         },
       },
       chats: {
@@ -770,10 +770,18 @@ test("users can only create or remove their own presence connection nodes", asyn
   const aliceDb = testEnv.authenticatedContext("alice").database();
   const bobDb = testEnv.authenticatedContext("bob").database();
 
-  await assertSucceeds(set(ref(aliceDb, "presence/alice/connections/secondPhone"), true));
+  await assertSucceeds(set(
+    ref(aliceDb, "presence/alice/connections/secondPhone"),
+    Date.now(),
+  ));
+  await assertSucceeds(set(
+    ref(aliceDb, "presence/alice/connections/secondPhone"),
+    Date.now() + 1000,
+  ));
   await assertSucceeds(remove(ref(aliceDb, "presence/alice/connections/secondPhone")));
-  await assertFails(set(ref(bobDb, "presence/alice/connections/forged"), true));
-  await assertFails(set(ref(aliceDb, "presence/bob/connections/forged"), true));
+  await assertFails(set(ref(aliceDb, "presence/alice/connections/legacy"), true));
+  await assertFails(set(ref(bobDb, "presence/alice/connections/forged"), Date.now()));
+  await assertFails(set(ref(aliceDb, "presence/bob/connections/forged"), Date.now()));
 });
 
 test("read receipts are written by their owner and respect read-receipt privacy", async () => {
