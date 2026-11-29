@@ -5,8 +5,6 @@ import android.widget.Toast
 import androidx.compose.material.icons.outlined.Share
 import com.example.inchat.update.InstalledApkShare
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 import com.example.inchat.ui.components.inChatOutlinedTextFieldColors
 import com.example.inchat.ui.components.InChatActionDialog
