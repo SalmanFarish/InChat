@@ -188,6 +188,88 @@ class OlmPendingReceiptProcessorTest {
     }
 
     @Test
+    fun normalRatchetReceiptsFollowSenderSequenceWhenRelayArrivalOrderIsReversed() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val databaseName = "olm-pending-sequence-order-${UUID.randomUUID()}.db"
+        context.deleteDatabase(databaseName)
+        val database = Room.databaseBuilder(context, LocalChatDatabase::class.java, databaseName)
+            .allowMainThreadQueries()
+            .build()
+        try {
+            val dao = database.olmInboundReceiptDao()
+            val ledger = OlmInboundDeliveryLedger(dao, "recipient", "recipient-device")
+            val remoteDevice = device("sender-device", "sender-identity")
+
+            // The sequence-2 envelope arrives first. Its lower receive timestamp
+            // makes Room return it before sequence 1 unless sequence ordering wins.
+            assertEquals(
+                OlmInboundRegistration.NEW,
+                ledger.register(
+                    "alice",
+                    "second-message",
+                    envelope("sender-device", "recipient-device", 1),
+                    receivedAtMillis = 100L,
+                    senderSequence = 2L,
+                ),
+            )
+            assertEquals(
+                OlmInboundRegistration.NEW,
+                ledger.register(
+                    "alice",
+                    "first-message",
+                    envelope("sender-device", "recipient-device", 1),
+                    receivedAtMillis = 200L,
+                    senderSequence = 1L,
+                ),
+            )
+
+            assertEquals(
+                listOf("second-message", "first-message"),
+                dao.getPending("recipient", 10).map { it.messageId },
+            )
+
+            val processed = mutableListOf<String>()
+            val processor = OlmPendingReceiptProcessor(
+                receiptDao = dao,
+                remoteDevicesForUser = { listOf(remoteDevice) },
+                trustVerifier = OlmDeviceTrustVerifier { _, _, _ -> true },
+                handoff = OlmInboundReceiptHandoff { receiptId, _, _, kind, _ ->
+                    assertEquals(OlmInboundCiphertextKind.NORMAL, kind)
+                    val message = requireNotNull(dao.getByReceiptId(receiptId))
+                    processed += message.messageId
+                    assertEquals(1, dao.markProcessed(receiptId, 300L))
+                    assertEquals(1, dao.markFinalized(receiptId))
+                    OlmInboundHandoffResult.COMMITTED
+                },
+                finalizer = OlmCommittedReceiptFinalizer { receiptId, _ ->
+                    dao.markFinalized(receiptId) == 1
+                },
+                authenticatedLocalUserId = { "recipient" },
+            )
+
+            val result = processor.processPending(limit = 10)
+
+            assertEquals(2, result.committed)
+            assertEquals(listOf("first-message", "second-message"), processed)
+            assertEquals(
+                1L,
+                dao.getByReceiptId(
+                    receiptId("alice", "sender-device", "first-message", "recipient-device"),
+                )?.senderSequence,
+            )
+            assertEquals(
+                2L,
+                dao.getByReceiptId(
+                    receiptId("alice", "sender-device", "second-message", "recipient-device"),
+                )?.senderSequence,
+            )
+        } finally {
+            database.close()
+            context.deleteDatabase(databaseName)
+        }
+    }
+
+    @Test
     fun processorBDoesNotSelectOrFinalizeAccountAReceiptsOnSharedDevice() = runBlocking {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val databaseName = "olm-pending-account-scope.db"
