@@ -29,7 +29,7 @@ internal class RoomOlmDeliveryQueueStore(
     override fun insertIfAbsent(deliveries: List<QueuedOlmDeviceDelivery>): Int {
         if (deliveries.isEmpty()) return 0
         return database.runInTransaction(Callable {
-            dao.insertIfAbsent(deliveries.map { it.toEntity() }).count { it != -1L }
+            insertSequenced(deliveries)
         })
     }
 
@@ -57,8 +57,7 @@ internal class RoomOlmDeliveryQueueStore(
             check(dao.insertOutgoingGroupCommitIfAbsent(commit.toEntity()) != -1L) {
                 "Outgoing group commit marker could not be inserted"
             }
-            val inserted = dao.insertIfAbsent(deliveries.map { it.toEntity() })
-                .count { it != -1L }
+            val inserted = insertSequenced(deliveries)
             check(inserted == deliveries.size) {
                 "Outgoing group fan-out conflicts with pre-existing delivery rows"
             }
@@ -85,7 +84,7 @@ internal class RoomOlmDeliveryQueueStore(
                 return@Callable 0
             }
             check(dao.insertOutgoingDirectCommitIfAbsent(commit.toEntity()) != -1L) { "Outgoing direct message commit marker could not be inserted" }
-            val inserted = dao.insertIfAbsent(deliveries.map { it.toEntity() }).count { it != -1L }
+            val inserted = insertSequenced(deliveries)
             check(inserted == deliveries.size) { "Outgoing direct fan-out conflicts with pre-existing delivery rows" }
             inserted
         })
@@ -148,8 +147,7 @@ internal class RoomOlmDeliveryQueueStore(
             ) {
                 "Outgoing direct message commit marker could not be inserted"
             }
-            val inserted = dao.insertIfAbsent(deliveries.map { it.toEntity() })
-                .count { it != -1L }
+            val inserted = insertSequenced(deliveries)
             check(inserted == deliveries.size) {
                 "Outgoing direct fan-out conflicts with pre-existing delivery rows"
             }
@@ -159,6 +157,89 @@ internal class RoomOlmDeliveryQueueStore(
             inserted
         })
     }
+
+    /** Runs only inside the caller's SQLite transaction. */
+    private fun insertSequenced(deliveries: List<QueuedOlmDeviceDelivery>): Int {
+        val newCount = deliveries.count { dao.getByDeliveryId(it.deliveryId) == null }
+        val nextByScope = linkedMapOf<SenderSequenceScope, Long>()
+        val sequenced = deliveries.map { delivery ->
+            val existing = dao.getByDeliveryId(delivery.deliveryId)
+            if (existing != null) {
+                require(
+                    existing.messageId == delivery.messageId &&
+                        existing.ownerUserId == delivery.ownerUserId &&
+                        existing.senderDeviceId == delivery.senderDeviceId &&
+                        existing.recipientUserId == delivery.recipientUserId &&
+                        existing.recipientDeviceId == delivery.recipientDeviceId &&
+                        existing.groupId == delivery.groupId &&
+                        existing.membershipEpoch == delivery.membershipEpoch &&
+                        existing.conversationId == delivery.conversationId &&
+                        existing.conversationPeerUserId == delivery.conversationPeerUserId &&
+                        existing.envelope == delivery.envelope
+                ) { "A delivery ID cannot be reused for different immutable ciphertext or routing metadata" }
+                require(existing.senderSequence > 0L) {
+                    "An existing outbox delivery has no durable sender sequence"
+                }
+                delivery.copy(senderSequence = existing.senderSequence)
+            } else {
+                val scope = SenderSequenceScope(
+                    ownerUserId = requireNotNull(delivery.ownerUserId),
+                    senderDeviceId = requireNotNull(delivery.senderDeviceId),
+                    recipientUserId = delivery.recipientUserId,
+                    recipientDeviceId = delivery.recipientDeviceId,
+                )
+                val sequence = nextByScope.getOrPut(scope) {
+                    dao.getDeliverySequence(
+                        scope.ownerUserId,
+                        scope.senderDeviceId,
+                        scope.recipientUserId,
+                        scope.recipientDeviceId,
+                    )?.nextSequence ?: 1L
+                }
+                require(sequence in 1L..9_007_199_254_740_991L) {
+                    "Sender delivery sequence is exhausted"
+                }
+                nextByScope[scope] = Math.addExact(sequence, 1L)
+                delivery.copy(senderSequence = sequence)
+            }
+        }
+
+        nextByScope.forEach { (scope, nextSequence) ->
+            val updated = dao.updateDeliverySequence(
+                scope.ownerUserId,
+                scope.senderDeviceId,
+                scope.recipientUserId,
+                scope.recipientDeviceId,
+                nextSequence,
+            )
+            if (updated == 0) {
+                check(
+                    dao.insertDeliverySequenceIfAbsent(
+                        OlmDeliverySequenceEntity(
+                            ownerUserId = scope.ownerUserId,
+                            senderDeviceId = scope.senderDeviceId,
+                            recipientUserId = scope.recipientUserId,
+                            recipientDeviceId = scope.recipientDeviceId,
+                            nextSequence = nextSequence,
+                        ),
+                    ) != -1L
+                ) { "Sender delivery sequence could not be persisted" }
+            }
+        }
+
+        val inserted = dao.insertIfAbsent(sequenced.map { it.toEntity() }).count { it != -1L }
+        check(inserted == newCount) {
+            "Outbox insertion did not match the number of newly sequenced delivery rows"
+        }
+        return inserted
+    }
+
+    private data class SenderSequenceScope(
+        val ownerUserId: String,
+        val senderDeviceId: String,
+        val recipientUserId: String,
+        val recipientDeviceId: String,
+    )
 
     private fun EncryptedOlmMessageEntity.matchesDirectLocalCopyIdentity(
         candidate: EncryptedOlmMessageEntity,

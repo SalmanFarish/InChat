@@ -56,6 +56,7 @@ internal data class QueuedOlmDeviceDelivery(
     val nextAttemptAtMillis: Long = 0,
     val leaseUntilMillis: Long = 0,
     val lastError: String? = null,
+    val senderSequence: Long = 0L,
 )
 
 /** Non-secret identity metadata atomically committed with a group-message Olm fan-out. */

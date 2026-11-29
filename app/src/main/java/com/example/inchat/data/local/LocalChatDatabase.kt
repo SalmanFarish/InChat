@@ -18,6 +18,7 @@ import com.example.inchat.crypto.OlmDeliveryQueueDao
 import com.example.inchat.crypto.OlmDeliveryReceiptDao
 import com.example.inchat.crypto.OlmDeliveryReceiptEntity
 import com.example.inchat.crypto.OlmDeviceDeliveryEntity
+import com.example.inchat.crypto.OlmDeliverySequenceEntity
 import com.example.inchat.crypto.EncryptedGroupOutgoingCommitEntity
 import com.example.inchat.crypto.EncryptedDirectOutgoingCommitEntity
 import com.example.inchat.crypto.EncryptedDirectPendingMessageDao
@@ -33,8 +34,8 @@ import com.example.inchat.crypto.SasVerificationMessageDao
 import com.example.inchat.crypto.SasVerificationMessageEntity
 
 @Database(
-    entities = [CachedMessageEntity::class, OlmDeviceDeliveryEntity::class, OlmDeliveryReceiptEntity::class, OlmInboundReceiptEntity::class, SasVerificationMessageEntity::class, EncryptedOlmMessageEntity::class, EncryptedGroupMessageEntity::class, EncryptedGroupMessageReceiptEntity::class, EncryptedGroupPendingMessageEntity::class, OlmGroupKeyDistributionEntity::class, EncryptedGroupOutgoingCommitEntity::class, EncryptedDirectOutgoingCommitEntity::class, EncryptedDirectPendingMessageEntity::class],
-    version = 23,
+    entities = [CachedMessageEntity::class, OlmDeviceDeliveryEntity::class, OlmDeliveryReceiptEntity::class, OlmInboundReceiptEntity::class, SasVerificationMessageEntity::class, EncryptedOlmMessageEntity::class, EncryptedGroupMessageEntity::class, EncryptedGroupMessageReceiptEntity::class, EncryptedGroupPendingMessageEntity::class, OlmGroupKeyDistributionEntity::class, EncryptedGroupOutgoingCommitEntity::class, EncryptedDirectOutgoingCommitEntity::class, EncryptedDirectPendingMessageEntity::class, OlmDeliverySequenceEntity::class],
+    version = 24,
     exportSchema = false,
 )
 abstract class LocalChatDatabase : RoomDatabase() {
@@ -662,13 +663,70 @@ abstract class LocalChatDatabase : RoomDatabase() {
             }
         }
 
+        /** Persist per-recipient-device Olm order and backfill existing queued ciphertext. */
+        internal val MIGRATION_23_24 = object : Migration(23, 24) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE olm_device_deliveries ADD COLUMN senderSequence INTEGER NOT NULL DEFAULT 0")
+                database.execSQL("ALTER TABLE olm_inbound_receipts ADD COLUMN senderSequence INTEGER NOT NULL DEFAULT 0")
+                database.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS olm_delivery_sequences (
+                        ownerUserId TEXT NOT NULL,
+                        senderDeviceId TEXT NOT NULL,
+                        recipientUserId TEXT NOT NULL,
+                        recipientDeviceId TEXT NOT NULL,
+                        nextSequence INTEGER NOT NULL,
+                        PRIMARY KEY(ownerUserId, senderDeviceId, recipientUserId, recipientDeviceId)
+                    )
+                    """.trimIndent(),
+                )
+                database.execSQL(
+                    """
+                    UPDATE olm_device_deliveries
+                    SET senderSequence = (
+                        SELECT COUNT(*)
+                        FROM olm_device_deliveries AS earlier
+                        WHERE earlier.ownerUserId = olm_device_deliveries.ownerUserId
+                          AND earlier.senderDeviceId = olm_device_deliveries.senderDeviceId
+                          AND earlier.recipientUserId = olm_device_deliveries.recipientUserId
+                          AND earlier.recipientDeviceId = olm_device_deliveries.recipientDeviceId
+                          AND earlier.rowid <= olm_device_deliveries.rowid
+                    )
+                    WHERE ownerUserId IS NOT NULL
+                      AND senderDeviceId IS NOT NULL
+                      AND recipientUserId IS NOT NULL
+                      AND recipientDeviceId IS NOT NULL
+                    """.trimIndent(),
+                )
+                database.execSQL(
+                    """
+                    INSERT OR REPLACE INTO olm_delivery_sequences (
+                        ownerUserId, senderDeviceId, recipientUserId, recipientDeviceId, nextSequence
+                    )
+                    SELECT ownerUserId, senderDeviceId, recipientUserId, recipientDeviceId,
+                           MAX(senderSequence) + 1
+                    FROM olm_device_deliveries
+                    WHERE ownerUserId IS NOT NULL
+                      AND senderDeviceId IS NOT NULL
+                      AND recipientUserId IS NOT NULL
+                      AND recipientDeviceId IS NOT NULL
+                    GROUP BY ownerUserId, senderDeviceId, recipientUserId, recipientDeviceId
+                    """.trimIndent(),
+                )
+                database.execSQL(
+                    "CREATE INDEX IF NOT EXISTS index_olm_device_deliveries_ownerUserId_senderDeviceId_recipientUserId_recipientDeviceId_senderSequence_status " +
+                        "ON olm_device_deliveries(ownerUserId, senderDeviceId, recipientUserId, recipientDeviceId, senderSequence, status)",
+                )
+            }
+        }
+
         @Volatile private var INSTANCE: LocalChatDatabase? = null
 
         fun getInstance(context: Context): LocalChatDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext, LocalChatDatabase::class.java, "inchat-local.db",
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24)
                     .build().also { INSTANCE = it }
             }
     }

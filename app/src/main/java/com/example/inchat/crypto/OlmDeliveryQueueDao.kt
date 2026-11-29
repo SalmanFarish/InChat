@@ -24,6 +24,15 @@ interface OlmDeliveryQueueDao {
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     fun insertIfAbsent(rows: List<OlmDeviceDeliveryEntity>): List<Long>
 
+    @Query("SELECT * FROM olm_delivery_sequences WHERE ownerUserId = :ownerUserId AND senderDeviceId = :senderDeviceId AND recipientUserId = :recipientUserId AND recipientDeviceId = :recipientDeviceId LIMIT 1")
+    fun getDeliverySequence(ownerUserId: String, senderDeviceId: String, recipientUserId: String, recipientDeviceId: String): OlmDeliverySequenceEntity?
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    fun insertDeliverySequenceIfAbsent(sequence: OlmDeliverySequenceEntity): Long
+
+    @Query("UPDATE olm_delivery_sequences SET nextSequence = :nextSequence WHERE ownerUserId = :ownerUserId AND senderDeviceId = :senderDeviceId AND recipientUserId = :recipientUserId AND recipientDeviceId = :recipientDeviceId")
+    fun updateDeliverySequence(ownerUserId: String, senderDeviceId: String, recipientUserId: String, recipientDeviceId: String, nextSequence: Long): Int
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     fun insertOutgoingDirectCommitIfAbsent(commit: EncryptedDirectOutgoingCommitEntity): Long
 
@@ -192,6 +201,20 @@ interface OlmDeliveryQueueDao {
             "WHERE ownerUserId = :ownerUserId AND senderDeviceId = :senderDeviceId AND " +
             "((status IN ('QUEUED', 'UPLOADED') AND nextAttemptAtMillis <= :nowMillis) " +
             "OR (status = 'IN_FLIGHT' AND leaseUntilMillis <= :nowMillis)) " +
+            "AND NOT EXISTS (SELECT 1 FROM olm_device_deliveries AS earlier " +
+            "WHERE earlier.ownerUserId = olm_device_deliveries.ownerUserId " +
+            "AND earlier.senderDeviceId = olm_device_deliveries.senderDeviceId " +
+            "AND earlier.recipientUserId = olm_device_deliveries.recipientUserId " +
+            "AND earlier.recipientDeviceId = olm_device_deliveries.recipientDeviceId " +
+            "AND earlier.senderSequence < olm_device_deliveries.senderSequence " +
+            "AND earlier.status IN ('QUEUED', 'IN_FLIGHT', 'FAILED')) " +
+            "AND NOT EXISTS (SELECT 1 FROM olm_device_deliveries AS earlier " +
+            "WHERE earlier.ownerUserId = olm_device_deliveries.ownerUserId " +
+            "AND earlier.senderDeviceId = olm_device_deliveries.senderDeviceId " +
+            "AND earlier.recipientUserId = olm_device_deliveries.recipientUserId " +
+            "AND earlier.recipientDeviceId = olm_device_deliveries.recipientDeviceId " +
+            "AND earlier.senderSequence < olm_device_deliveries.senderSequence " +
+            "AND earlier.status IN ('QUEUED', 'IN_FLIGHT', 'FAILED')) " +
             "ORDER BY CASE WHEN status IN ('QUEUED', 'UPLOADED') THEN nextAttemptAtMillis ELSE leaseUntilMillis END ASC, deliveryId ASC " +
             "LIMIT 1"
     )
