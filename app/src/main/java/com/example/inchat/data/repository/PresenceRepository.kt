@@ -365,6 +365,8 @@ object PresenceRepository {
 
             override fun onCancelled(error: DatabaseError) {
                 if (sessionGeneration == sessionId && currentUid == uid) {
+                    heartbeatJob?.cancel()
+                    heartbeatJob = null
                     connectionAttemptGeneration += 1L
                     connectionSetupInFlight = false
                     activeConnectionRef = null
