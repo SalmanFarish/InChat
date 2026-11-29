@@ -14,6 +14,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -35,9 +37,26 @@ internal fun EncryptedMessageDeliveryIndicator(
     ) { current ->
         when (current) {
             EncryptedMessageDeliveryStatus.NOT_TRACKED -> Unit
-            EncryptedMessageDeliveryStatus.WAITING,
+            EncryptedMessageDeliveryStatus.WAITING ->
+                Text(
+                    text = "…",
+                    modifier = Modifier.semantics {
+                        contentDescription = "Waiting for secure delivery"
+                    },
+                    fontSize = 11.sp,
+                    color = tint,
+                    maxLines = 1
+                )
             EncryptedMessageDeliveryStatus.FAILED ->
-                Text(text = "!", fontSize = 11.sp, color = tint, maxLines = 1)
+                Text(
+                    text = "!",
+                    modifier = Modifier.semantics {
+                        contentDescription = "Message not sent"
+                    },
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 1
+                )
             EncryptedMessageDeliveryStatus.SENDING -> DeliveryPulse(tint)
             EncryptedMessageDeliveryStatus.SENT ->
                 Icon(
@@ -60,7 +79,7 @@ internal fun EncryptedMessageDeliveryIndicator(
 internal fun encryptedDeliveryStatusText(status: EncryptedMessageDeliveryStatus): String =
     when (status) {
         EncryptedMessageDeliveryStatus.NOT_TRACKED -> ""
-        EncryptedMessageDeliveryStatus.WAITING -> "Waiting…"
+        EncryptedMessageDeliveryStatus.WAITING -> "Waiting for secure delivery…"
         EncryptedMessageDeliveryStatus.SENDING -> "Sending…"
         EncryptedMessageDeliveryStatus.SENT -> "Sent"
         EncryptedMessageDeliveryStatus.DELIVERED -> "Delivered"
