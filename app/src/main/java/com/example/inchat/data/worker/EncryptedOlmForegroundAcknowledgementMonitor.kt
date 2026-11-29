@@ -14,6 +14,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Keeps foreground sender delivery state responsive without relying on a silent
@@ -30,6 +31,7 @@ internal object EncryptedOlmForegroundAcknowledgementMonitor {
     private var reference: DatabaseReference? = null
     private var listener: ChildEventListener? = null
     private var wakeJob: Job? = null
+    private var wakeAgain = false
     private var reconnectJob: Job? = null
     private var reconnectFailureCount = 0
 
@@ -66,6 +68,114 @@ internal object EncryptedOlmForegroundAcknowledgementMonitor {
         }
     }
 
+    /**
+     * FCM ACKs are also needed for Cloudflare mailbox deliveries, whose ACK records
+     * are not visible in the Firebase RTDB listener. Persist the normal worker
+     * resolver first, then process immediately if this exact sender device is active.
+     */
+    fun wakeFromPush(
+        context: Context,
+        expectedOwnerUserId: String,
+        expectedSenderDeviceId: String,
+        wakeReceivedAtMillis: Long,
+    ) {
+        runCatching {
+            EncryptedOlmFcmWakeResolverWorker.scheduleAcknowledgement(
+                context = context.applicationContext,
+                ownerUserId = expectedOwnerUserId,
+                expectedSenderDeviceId = expectedSenderDeviceId,
+            )
+        }.onFailure { error ->
+            Log.w(TAG, "Could not persist encrypted ACK recovery work.", error)
+        }
+
+        scope.launch {
+            if (isForegroundAcknowledgementWakeInScope(
+                    isForeground = foreground,
+                    activeOwnerUserId = ownerUserId,
+                    expectedOwnerUserId = expectedOwnerUserId,
+                    activeDeviceId = deviceId,
+                    expectedDeviceId = expectedSenderDeviceId,
+                    authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
+                )
+            ) {
+                requestForegroundAcknowledgementPass(
+                    context = context.applicationContext,
+                    ownerUserId = expectedOwnerUserId,
+                    senderDeviceId = expectedSenderDeviceId,
+                    wakeReceivedAtMillis = wakeReceivedAtMillis,
+                )
+            }
+        }
+    }
+
+    /** Coalesce ACK bursts and re-read after a pass if another child arrived meanwhile. */
+    private fun requestForegroundAcknowledgementPass(
+        context: Context,
+        ownerUserId: String,
+        senderDeviceId: String,
+        wakeReceivedAtMillis: Long = 0L,
+    ) {
+        if (wakeJob?.isActive == true) {
+            wakeAgain = true
+            return
+        }
+        wakeAgain = false
+        wakeJob = scope.launch {
+            do {
+                wakeAgain = false
+                delay(100L)
+                if (!isForegroundAcknowledgementWakeInScope(
+                        isForeground = foreground,
+                        activeOwnerUserId = this@EncryptedOlmForegroundAcknowledgementMonitor.ownerUserId,
+                        expectedOwnerUserId = ownerUserId,
+                        activeDeviceId = deviceId,
+                        expectedDeviceId = senderDeviceId,
+                        authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
+                    )
+                ) {
+                    return@launch
+                }
+
+                try {
+                    val result = withContext(Dispatchers.IO) {
+                        EncryptedOlmForegroundAcknowledgementProcessor.process(
+                            context = context,
+                            ownerUserId = ownerUserId,
+                            senderDeviceId = senderDeviceId,
+                        )
+                    }
+                    Log.i(
+                        TAG,
+                        "Foreground ACK wake completed: acknowledged=${result.removed}, unmatched=${result.unmatched}, wakeAgeMs=" +
+                            (if (wakeReceivedAtMillis > 0L) {
+                                (System.currentTimeMillis() - wakeReceivedAtMillis).coerceAtLeast(0L)
+                            } else {
+                                -1L
+                            }),
+                    )
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    Log.w(TAG, "Foreground encrypted ACK processing failed; handing recovery to WorkManager.", error)
+                    EncryptedOlmDeliveryWorker.scheduleImmediate(
+                        context = context,
+                        ownerUserId = ownerUserId,
+                        senderDeviceId = senderDeviceId,
+                    )
+                    return@launch
+                }
+            } while (wakeAgain && isForegroundAcknowledgementWakeInScope(
+                    isForeground = foreground,
+                    activeOwnerUserId = ownerUserId,
+                    expectedOwnerUserId = ownerUserId,
+                    activeDeviceId = deviceId,
+                    expectedDeviceId = senderDeviceId,
+                    authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
+                ))
+        }
+    }
+
     private fun attachIfReady() {
         if (!foreground || reference != null || reconnectJob?.isActive == true) return
         val context = appContext ?: return
@@ -91,27 +201,13 @@ internal object EncryptedOlmForegroundAcknowledgementMonitor {
                 ) return
 
                 reconnectFailureCount = 0
-                // Firebase replays existing ACK children on attach; collapse a batch
-                // into one sender pass. The durable worker reads every ACK.
-                if (wakeJob?.isActive == true) return
-                wakeJob = scope.launch {
-                    delay(100L)
-                    if (isForegroundAcknowledgementWakeInScope(
-                            isForeground = foreground,
-                            activeOwnerUserId = ownerUserId,
-                            expectedOwnerUserId = uid,
-                            activeDeviceId = deviceId,
-                            expectedDeviceId = localDeviceId,
-                            authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
-                        )
-                    ) {
-                        EncryptedOlmDeliveryWorker.scheduleImmediate(
-                            context = context,
-                            ownerUserId = uid,
-                            senderDeviceId = localDeviceId,
-                        )
-                    }
-                }
+                // Firebase replays existing ACK children on attach. Process a
+                // single snapshot now, and remember events arriving during the pass.
+                requestForegroundAcknowledgementPass(
+                    context = context,
+                    ownerUserId = uid,
+                    senderDeviceId = localDeviceId,
+                )
             }
 
             override fun onChildAdded(snapshot: DataSnapshot, previousChildName: String?) = wakeSender()
@@ -165,6 +261,7 @@ internal object EncryptedOlmForegroundAcknowledgementMonitor {
         reconnectFailureCount = 0
         wakeJob?.cancel()
         wakeJob = null
+        wakeAgain = false
         val activeReference = reference
         val activeListener = listener
         if (activeReference != null && activeListener != null) {
