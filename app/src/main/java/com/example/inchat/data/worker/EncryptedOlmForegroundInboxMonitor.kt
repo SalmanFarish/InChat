@@ -109,7 +109,7 @@ internal object EncryptedOlmForegroundInboxMonitor {
             ) {
                 requestForegroundInboxPass(
                     context = context.applicationContext,
-                    ownerUserId = expectedOwnerUserId,
+                    expectedOwnerUserId = expectedOwnerUserId,
                     recipientDeviceId = activeDeviceId,
                     wakeReceivedAtMillis = wakeReceivedAtMillis,
                 )
@@ -126,7 +126,7 @@ internal object EncryptedOlmForegroundInboxMonitor {
     /** One coalesced direct inbox pass; callbacks during execution request one more pass. */
     private fun requestForegroundInboxPass(
         context: Context,
-        ownerUserId: String,
+        expectedOwnerUserId: String,
         recipientDeviceId: String,
         wakeReceivedAtMillis: Long = 0L,
     ) {
@@ -141,8 +141,8 @@ internal object EncryptedOlmForegroundInboxMonitor {
                 delay(100L)
                 if (!isForegroundInboxWakeInScope(
                         isForeground = foreground,
-                        activeOwnerUserId = this@EncryptedOlmForegroundInboxMonitor.ownerUserId,
-                        expectedOwnerUserId = ownerUserId,
+                        activeOwnerUserId = ownerUserId,
+                        expectedOwnerUserId = expectedOwnerUserId,
                         activeDeviceId = deviceId,
                         expectedDeviceId = recipientDeviceId,
                         authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
@@ -157,7 +157,7 @@ internal object EncryptedOlmForegroundInboxMonitor {
                 val result = withContext(Dispatchers.IO) {
                     EncryptedOlmInboxPipeline.run(
                         context = context,
-                        ownerUserId = ownerUserId,
+                        ownerUserId = expectedOwnerUserId,
                         recipientDeviceId = recipientDeviceId,
                         wakeReceivedAtMillis = wakeReceivedAtMillis,
                     )
@@ -167,13 +167,13 @@ internal object EncryptedOlmForegroundInboxMonitor {
                         "InChatInboxMonitor",
                         "Foreground encrypted inbox pass did not complete cleanly; handing recovery to WorkManager.",
                     )
-                    EncryptedOlmInboxWorker.wake(context, ownerUserId, recipientDeviceId)
+                    EncryptedOlmInboxWorker.wake(context, expectedOwnerUserId, recipientDeviceId)
                     return@launch
                 }
             } while (wakeAgain && isForegroundInboxWakeInScope(
                     isForeground = foreground,
-                    activeOwnerUserId = this@EncryptedOlmForegroundInboxMonitor.ownerUserId,
-                    expectedOwnerUserId = ownerUserId,
+                    activeOwnerUserId = ownerUserId,
+                    expectedOwnerUserId = expectedOwnerUserId,
                     activeDeviceId = deviceId,
                     expectedDeviceId = recipientDeviceId,
                     authenticatedUserId = FirebaseAuth.getInstance().currentUser?.uid,
@@ -210,7 +210,7 @@ internal object EncryptedOlmForegroundInboxMonitor {
                 reconnectFailureCount = 0
                 requestForegroundInboxPass(
                     context = context,
-                    ownerUserId = uid,
+                    expectedOwnerUserId = uid,
                     recipientDeviceId = localDeviceId,
                 )
             }
