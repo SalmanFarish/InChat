@@ -82,12 +82,6 @@ object PresenceRepository {
         var lastSeenVisibilityListener: ValueEventListener? = null
         var connectionsRetryJob: Job? = null
         var lastSeenRetryJob: Job? = null
-        val freshnessJob = launch {
-            while (isActive) {
-                delay(PresenceConnectionPolicy.RECHECK_INTERVAL_MILLIS)
-                emitPresence()
-            }
-        }
         lateinit var attachConnectionsListener: () -> Unit
         lateinit var attachLastSeenListener: () -> Unit
 
@@ -106,6 +100,12 @@ object PresenceRepository {
             )
         }
 
+        val freshnessJob = launch {
+            while (isActive) {
+                delay(PresenceConnectionPolicy.RECHECK_INTERVAL_MILLIS)
+                emitPresence()
+            }
+        }
         fun scheduleConnectionsRetry() {
             if (connectionsRetryJob?.isActive == true) return
             connectionsRetryJob = launch {
