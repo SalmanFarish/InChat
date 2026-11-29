@@ -93,9 +93,10 @@ fun GroupChatScreen(
     // Encrypted history stores sender IDs, so resolve only the senders
     // present in this timeline and never expose raw account IDs in the UI.
     val userRepository = remember { UserRepository() }
-    val encryptedSenderIds = remember(encryptedMessages, pendingEncryptedMessages) {
-        (encryptedMessages.map { it.senderUserId } +
-            pendingEncryptedMessages.map { it.senderUserId })
+    // Pending intents are authored locally by the current user and do not
+    // carry sender metadata. Only committed encrypted history needs name lookup.
+    val encryptedSenderIds = remember(encryptedMessages) {
+        encryptedMessages.map { it.senderUserId }
             .filter(String::isNotBlank)
             .toSet()
     }
