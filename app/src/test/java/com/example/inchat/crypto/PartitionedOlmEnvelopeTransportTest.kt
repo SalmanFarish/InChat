@@ -146,7 +146,7 @@ class PartitionedOlmEnvelopeTransportTest {
 
         assertEquals(listOf("new-direct", "legacy-direct", "legacy-group"), items.map { it.deliveryId })
         assertEquals(
-            listOf(OlmRelayOrigin.FIREBASE, OlmRelayOrigin.FIREBASE, OlmRelayOrigin.CLOUDFLARE),
+            listOf(OlmRelayOrigin.CLOUDFLARE, OlmRelayOrigin.FIREBASE, OlmRelayOrigin.FIREBASE),
             items.map { it.relayOrigin },
         )
 
