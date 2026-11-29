@@ -59,6 +59,72 @@ class RoomOlmDeliveryQueueStoreTest {
     }
 
     @Test
+    fun senderSequenceDoesNotResetWhenAcknowledgedOutboxRowsAreDeletedOrDatabaseReopens() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "olm-queue-sequence-counter-persistence.db"
+        context.deleteDatabase(name)
+
+        val firstDatabase = Room.databaseBuilder(context, LocalChatDatabase::class.java, name)
+            .allowMainThreadQueries().build()
+        val firstQueue = OlmDeliveryQueue(
+            RoomOlmDeliveryQueueStore(firstDatabase, firstDatabase.olmDeliveryQueueDao()),
+        )
+        try {
+            assertEquals(
+                1,
+                firstQueue.enqueue(
+                    "alice",
+                    "sender-device",
+                    "first-message",
+                    listOf(prepared("recipient-device")),
+                ),
+            )
+            val first = requireNotNull(
+                firstQueue.claimNext("alice", "sender-device", 10_000L),
+            )
+            assertEquals(1L, first.senderSequence)
+            assertTrue(firstQueue.markUploaded(first, 10_000L))
+            val firstAck = OlmDeliveryAcknowledgement(
+                deliveryId = first.deliveryId,
+                recipientUserId = first.recipientUserId,
+                recipientDeviceId = first.recipientDeviceId,
+                messageId = first.messageId,
+                senderUserId = "alice",
+                senderDeviceId = "sender-device",
+            )
+            assertTrue(firstQueue.removeAcknowledgedDelivery(firstAck))
+            assertNull(firstDatabase.olmDeliveryQueueDao().getByDeliveryId(first.deliveryId))
+        } finally {
+            firstDatabase.close()
+        }
+
+        val secondDatabase = Room.databaseBuilder(context, LocalChatDatabase::class.java, name)
+            .allowMainThreadQueries().build()
+        try {
+            val secondQueue = OlmDeliveryQueue(
+                RoomOlmDeliveryQueueStore(secondDatabase, secondDatabase.olmDeliveryQueueDao()),
+            )
+            assertEquals(
+                1,
+                secondQueue.enqueue(
+                    "alice",
+                    "sender-device",
+                    "second-message",
+                    listOf(prepared("recipient-device")),
+                ),
+            )
+            val second = requireNotNull(
+                secondQueue.claimNext("alice", "sender-device", 20_000L),
+            )
+            assertEquals("second-message", second.messageId)
+            assertEquals(2L, second.senderSequence)
+        } finally {
+            secondDatabase.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
     fun ciphertextOutboxSurvivesDatabaseReopen() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val databaseName = "olm-queue-persistence-test.db"
