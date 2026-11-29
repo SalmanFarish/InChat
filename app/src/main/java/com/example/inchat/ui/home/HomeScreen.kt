@@ -76,6 +76,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.Modifier
@@ -87,6 +89,7 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.window.Popup
@@ -2035,14 +2038,21 @@ private fun ConversationItem(
     val previewText = visibleLocalPreview?.text ?: conversation.safeInboxPreview()
 
     val isContextMenuFocused = showActions && !isSelectionMode
+    val isContextMenuBackground = isContextMenuOpen && !isContextMenuFocused && !isSelectionMode
     val contextDimAlpha by animateFloatAsState(
-        targetValue = if (isContextMenuOpen && !isContextMenuFocused && !isSelectionMode) {
-            0.48f
-        } else {
-            1f
-        },
-        animationSpec = tween(175),
+        targetValue = if (isContextMenuBackground) 0.56f else 1f,
+        animationSpec = tween(190),
         label = "conversationContextDim"
+    )
+    val contextBlurRadius by animateFloatAsState(
+        targetValue = if (isContextMenuBackground) 3.5f else 0f,
+        animationSpec = tween(190),
+        label = "conversationContextBlur"
+    )
+    val contextFocusScale by animateFloatAsState(
+        targetValue = if (isContextMenuFocused) 1.04f else 1f,
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 440f),
+        label = "conversationContextScale"
     )
     // Keep context-menu focus visually quiet; reserve the green treatment
     // for explicit multi-selection.
@@ -2065,10 +2075,20 @@ private fun ConversationItem(
         label = "conversationSelectionBorder"
     )
 
-    Box(modifier = itemModifier) {
+    Box(
+        modifier = itemModifier.zIndex(if (isContextMenuFocused) 1f else 0f)
+    ) {
         Surface(
             modifier = Modifier
-                .graphicsLayer(alpha = contextDimAlpha)
+                .blur(
+                    radius = contextBlurRadius.dp,
+                    edgeTreatment = BlurredEdgeTreatment.Unbounded
+                )
+                .graphicsLayer {
+                    alpha = contextDimAlpha
+                    scaleX = contextFocusScale
+                    scaleY = contextFocusScale
+                }
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 3.dp)
                 .combinedClickable(
