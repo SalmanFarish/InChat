@@ -11,6 +11,7 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.activity.compose.BackHandler
@@ -20,6 +21,10 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -1003,95 +1008,112 @@ private fun HomeHeader(
     onSelectAll: () -> Unit,
     onNewChatClick: () -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 22.dp, top = 22.dp, end = 20.dp, bottom = 18.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        if (selectionMode) {
-            TextButton(
-                onClick = onCancelSelection,
-                modifier = Modifier.width(76.dp),
-                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 8.dp)
-            ) {
-                Text(
-                    text = "Cancel",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-
-            Box(
-                modifier = Modifier.weight(1f),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "$selectedCount Selected",
-                    style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp),
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
-
-            TextButton(
-                onClick = onSelectAll,
-                modifier = Modifier.width(96.dp),
-                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 8.dp)
-            ) {
-                Text(
-                    text = if (allSelected) "Deselect All" else "Select All",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1
-                )
-            }
-        } else {
-            Text(
-                text = "Messages",
-                style = MaterialTheme.typography.headlineMedium.copy(
-                    fontSize = 27.sp,
-                    lineHeight = 32.sp
-                ),
-                color = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.weight(1f)
-            )
-
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary
-            ) {
-                IconButton(
-                    onClick = onNewChatClick,
-                    modifier = Modifier.size(42.dp)
+    AnimatedContent(
+        targetState = selectionMode,
+        modifier = Modifier.fillMaxWidth(),
+        transitionSpec = {
+            (fadeIn(animationSpec = InChatMotion.effects(185)) +
+                slideInVertically(
+                    initialOffsetY = { height -> height / 8 },
+                    animationSpec = InChatMotion.navigationSpring()
+                )) togetherWith
+                (fadeOut(animationSpec = InChatMotion.effects(125)) +
+                    slideOutVertically(
+                        targetOffsetY = { height -> -height / 10 },
+                        animationSpec = InChatMotion.navigationSpring()
+                    ))
+        },
+        label = "homeHeaderSelectionTransition"
+    ) { showSelectionActions ->
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 22.dp, top = 22.dp, end = 20.dp, bottom = 18.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (showSelectionActions) {
+                TextButton(
+                    onClick = onCancelSelection,
+                    modifier = Modifier.width(76.dp),
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 8.dp)
                 ) {
-                    val plusColor = MaterialTheme.colorScheme.onPrimary
-                    Canvas(modifier = Modifier.size(18.dp)) {
-                        val arm = 6.5.dp.toPx()
-                        val centerX = size.width / 2f
-                        val centerY = size.height / 2f
-                        val stroke = 2.dp.toPx()
-                        drawLine(
-                            color = plusColor,
-                            start = Offset(centerX - arm, centerY),
-                            end = Offset(centerX + arm, centerY),
-                            strokeWidth = stroke,
-                            cap = StrokeCap.Round
-                        )
-                        drawLine(
-                            color = plusColor,
-                            start = Offset(centerX, centerY - arm),
-                            end = Offset(centerX, centerY + arm),
-                            strokeWidth = stroke,
-                            cap = StrokeCap.Round
-                        )
+                    Text(
+                        text = "Cancel",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "$selectedCount Selected",
+                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp),
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+
+                TextButton(
+                    onClick = onSelectAll,
+                    modifier = Modifier.width(96.dp),
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = if (allSelected) "Deselect All" else "Select All",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1
+                    )
+                }
+            } else {
+                Text(
+                    text = "Messages",
+                    style = MaterialTheme.typography.headlineMedium.copy(
+                        fontSize = 27.sp,
+                        lineHeight = 32.sp
+                    ),
+                    color = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.weight(1f)
+                )
+
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                ) {
+                    IconButton(
+                        onClick = onNewChatClick,
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        val plusColor = MaterialTheme.colorScheme.onPrimary
+                        Canvas(modifier = Modifier.size(18.dp)) {
+                            val arm = 6.5.dp.toPx()
+                            val centerX = size.width / 2f
+                            val centerY = size.height / 2f
+                            val stroke = 2.dp.toPx()
+                            drawLine(
+                                color = plusColor,
+                                start = Offset(centerX - arm, centerY),
+                                end = Offset(centerX + arm, centerY),
+                                strokeWidth = stroke,
+                                cap = StrokeCap.Round
+                            )
+                            drawLine(
+                                color = plusColor,
+                                start = Offset(centerX, centerY - arm),
+                                end = Offset(centerX, centerY + arm),
+                                strokeWidth = stroke,
+                                cap = StrokeCap.Round
+                            )
+                        }
                     }
                 }
             }
         }
     }
 }
-
 @Composable
 private fun BulkSelectionBar(
     enabled: Boolean,
@@ -2108,15 +2130,20 @@ private fun ConversationItem(
         } else {
             MaterialTheme.colorScheme.surface
         },
-        animationSpec = tween(170),
+        animationSpec = InChatMotion.effects(210),
         label = "conversationSelectionSurface"
     )
     val rowBorderColor by animateColorAsState(
         targetValue = MaterialTheme.colorScheme.outlineVariant.copy(
             alpha = if (isSelected) 0.82f else 0.68f
         ),
-        animationSpec = tween(170),
+        animationSpec = InChatMotion.effects(210),
         label = "conversationSelectionBorder"
+    )
+    val rowBorderWidth by animateDpAsState(
+        targetValue = if (isSelected) 1.25.dp else 0.75.dp,
+        animationSpec = InChatMotion.effects(210),
+        label = "conversationSelectionBorderWidth"
     )
 
     val isFocusedRow = isContextMenuFocused || isPressedFocused
@@ -2146,7 +2173,7 @@ private fun ConversationItem(
             shape = RoundedCornerShape(18.dp),
             color = rowSurfaceColor,
             border = BorderStroke(
-                width = if (isSelected) 1.25.dp else 0.75.dp,
+                width = rowBorderWidth,
                 color = rowBorderColor
             ),
             shadowElevation = 0.dp
@@ -2161,8 +2188,11 @@ private fun ConversationItem(
                     visible = isSelectionMode,
                     enter = fadeIn(animationSpec = tween(130)) +
                         scaleIn(initialScale = 0.72f, animationSpec = tween(160)),
-                    exit = fadeOut(animationSpec = tween(110)) +
-                        scaleOut(targetScale = 0.72f, animationSpec = tween(120))
+                    exit = fadeOut(animationSpec = InChatMotion.effects(155)) +
+                        scaleOut(
+                            targetScale = 0.78f,
+                            animationSpec = InChatMotion.contentSpring()
+                        )
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val selectorFill by animateColorAsState(
@@ -2197,8 +2227,11 @@ private fun ConversationItem(
                                         initialScale = 0.58f,
                                         animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f)
                                     ),
-                                exit = fadeOut(animationSpec = tween(90)) +
-                                    scaleOut(targetScale = 0.58f, animationSpec = tween(100))
+                                exit = fadeOut(animationSpec = InChatMotion.effects(135)) +
+                                    scaleOut(
+                                        targetScale = 0.68f,
+                                        animationSpec = InChatMotion.contentSpring()
+                                    )
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
