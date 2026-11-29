@@ -339,6 +339,15 @@ class OlmPendingReceiptProcessorConcurrencyTest {
         override fun getByReceiptId(receiptId: String): OlmInboundReceiptEntity? = rows[receiptId]
 
         @Synchronized
+        override fun updateSenderSequenceIfMissing(receiptId: String, senderSequence: Long): Int {
+            require(senderSequence > 0L)
+            val row = rows[receiptId] ?: return 0
+            if (row.senderSequence != 0L) return 0
+            rows[receiptId] = row.copy(senderSequence = senderSequence)
+            return 1
+        }
+
+        @Synchronized
         override fun getPending(recipientUserId: String, limit: Int): List<OlmInboundReceiptEntity> =
             rows.values.filter { it.recipientUserId == recipientUserId && it.status == OlmInboundReceiptStatus.PENDING.name }
                 .sortedWith(
