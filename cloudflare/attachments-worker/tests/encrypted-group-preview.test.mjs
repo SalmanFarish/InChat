@@ -214,7 +214,28 @@ test("updates all current group member inboxes using only a generic encrypted pr
   }
   assert.equal(state.database.get("userChats/alice/" + groupId).unreadCount, 0);
   assert.equal(state.database.get("userChats/bob/" + groupId).unreadCount, 0);
+  assert.equal(state.database.get("userChats/bob/" + groupId).lastIncomingMessageTimestamp, 1_000);
   assert.equal(state.database.get("userChats/carol/" + groupId).unreadCount, 1);
+  assert.equal(state.database.get("userChats/carol/" + groupId).lastIncomingMessageTimestamp, 1_000);
+});
+
+test("clears stale unread when the recipient's own message is newer than the latest incoming message", async () => {
+  const state = fixture({ recipientReadTimestamp: 1_000 });
+  state.database.set("userChats/bob/" + groupId, {
+    unreadCount: 2,
+    lastTimestamp: 2_000,
+    lastSenderId: "bob",
+    lastIncomingMessageTimestamp: 1_000,
+  });
+
+  const response = await state.send();
+
+  assert.equal(response.status, 200);
+  const inbox = state.database.get("userChats/bob/" + groupId);
+  assert.equal(inbox.lastTimestamp, 2_000);
+  assert.equal(inbox.lastSenderId, "bob");
+  assert.equal(inbox.lastIncomingMessageTimestamp, 1_000);
+  assert.equal(inbox.unreadCount, 0);
 });
 
 test("duplicate device deliveries do not increment group unread counts more than once", async () => {

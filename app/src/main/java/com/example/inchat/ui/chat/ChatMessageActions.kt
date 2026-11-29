@@ -454,6 +454,7 @@ private fun MessageInfoContent(
                     label = "Read",
                     value = when {
                         !isSeen -> "Not read yet"
+                        seenByCount == 1 -> "Read by 1 person"
                         seenByCount > 1 -> "Read by $seenByCount people"
                         else -> "Read"
                     },

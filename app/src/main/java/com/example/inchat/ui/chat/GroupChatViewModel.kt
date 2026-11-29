@@ -123,6 +123,10 @@ class GroupChatViewModel : ViewModel() {
     private var trustChangeRetryJob: Job? = null
     private val pendingOutgoingIntentMutex = MegolmPendingGroupIntentRetryLock.mutex
     private val pendingOutgoingIntentPersistenceMutex = Mutex()
+    private val groupReadMutex = Mutex()
+    private val groupReadRequestLock = Any()
+    private var highestGroupReadTimestampRequested = 0L
+    private var lastGroupReadTimestampCommitted = 0L
     private var groupJob: Job? = null
     private var messagesJob: Job? = null
     private var encryptedMessagesJob: Job? = null
@@ -206,6 +210,10 @@ class GroupChatViewModel : ViewModel() {
 
         listeningGroupId = groupId
         listeningUserId = currentUserId
+        synchronized(groupReadRequestLock) {
+            highestGroupReadTimestampRequested = 0L
+            lastGroupReadTimestampCommitted = 0L
+        }
         hasRequestedOlderMessages = false
         _hasOlderMessages.value = false
         _isLoadingOlderMessages.value = false
@@ -1133,20 +1141,62 @@ class GroupChatViewModel : ViewModel() {
         currentUserId: String,
         timestamp: Long
     ) {
+        val targetGroupId = listeningGroupId
         if (
             currentUserId.isBlank() ||
-            listeningGroupId.isBlank() ||
+            targetGroupId.isBlank() ||
+            currentUserId != listeningUserId ||
             timestamp <= 0L
         ) {
             return
         }
 
+        // Compose can emit the same conversation timeline several times while
+        // Room and encrypted messages settle. Coalesce those requests to the
+        // newest timestamp, then serialize Firebase writes so an older update
+        // cannot land after a newer read cursor.
+        synchronized(groupReadRequestLock) {
+            highestGroupReadTimestampRequested =
+                maxOf(highestGroupReadTimestampRequested, timestamp)
+        }
+
         viewModelScope.launch {
-            groupRepository.markGroupRead(
-                currentUserId = currentUserId,
-                groupId = listeningGroupId,
-                timestamp = timestamp
-            )
+            groupReadMutex.withLock {
+                if (
+                    listeningGroupId != targetGroupId ||
+                    listeningUserId != currentUserId ||
+                    FirebaseAuth.getInstance().currentUser?.uid != currentUserId
+                ) {
+                    return@withLock
+                }
+
+                val timestampToCommit = synchronized(groupReadRequestLock) {
+                    highestGroupReadTimestampRequested
+                }
+                val alreadyCommitted = synchronized(groupReadRequestLock) {
+                    lastGroupReadTimestampCommitted
+                }
+                if (timestampToCommit <= alreadyCommitted) {
+                    return@withLock
+                }
+
+                groupRepository.markGroupRead(
+                    currentUserId = currentUserId,
+                    groupId = targetGroupId,
+                    timestamp = timestampToCommit
+                ).onSuccess {
+                    synchronized(groupReadRequestLock) {
+                        lastGroupReadTimestampCommitted =
+                            maxOf(lastGroupReadTimestampCommitted, timestampToCommit)
+                    }
+                }.onFailure { error ->
+                    Log.e(
+                        "GroupChatViewModel",
+                        "Could not mark group $targetGroupId read through $timestampToCommit",
+                        error
+                    )
+                }
+            }
         }
     }
 

@@ -102,6 +102,16 @@ async function updateMemberInbox({
       ...(typeof existing.unreadCount === "number" ? {} : { unreadCount: 0 }),
     };
 
+    // Keep the read boundary separate from lastTimestamp: the latter can
+    // belong to this member's own outgoing message and must not block
+    // reconciliation of messages received from other group members.
+    if (memberId !== senderUid) {
+      const previousIncomingTimestamp = Number(existing.lastIncomingMessageTimestamp || 0);
+      next.lastIncomingMessageTimestamp = Number.isFinite(previousIncomingTimestamp) ?
+        Math.max(previousIncomingTimestamp, sentAtMillis) :
+        sentAtMillis;
+    }
+
     if (memberId !== senderUid && !alreadyProcessed &&
         (!Number.isFinite(cursor) || cursor < sentAtMillis)) {
       const unreadCount = Number(next.unreadCount);
@@ -123,10 +133,13 @@ async function updateMemberInbox({
       if (Number.isFinite(latestRead) && latestRead > 0) {
         const latest = await readWithEtag(env, adminToken, path, fetchImpl);
         const latestInbox = isRecord(latest.value) ? latest.value : null;
-        const latestTimestamp = Number(latestInbox?.lastTimestamp || 0);
+        const latestIncomingTimestamp = Number(
+          latestInbox?.lastIncomingMessageTimestamp || 0,
+        );
         const unreadCount = Number(latestInbox?.unreadCount || 0);
-        if (latestInbox && Number.isFinite(latestTimestamp) &&
-            latestRead >= latestTimestamp && unreadCount > 0) {
+        if (latestInbox && Number.isFinite(latestIncomingTimestamp) &&
+            latestIncomingTimestamp > 0 &&
+            latestRead >= latestIncomingTimestamp && unreadCount > 0) {
           await putWithEtag(
             env,
             adminToken,
