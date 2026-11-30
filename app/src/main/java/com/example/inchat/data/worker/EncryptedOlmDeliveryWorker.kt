@@ -274,6 +274,16 @@ class EncryptedOlmDeliveryWorker(
                     // callback to retry if WorkManager enqueue throws.
                     acknowledgementFollowUp.scheduleOnce()
                 },
+                onDeliveryAcknowledged = { delivery, relayOrigin ->
+                    EncryptedOlmForegroundAcknowledgementProcessor.confirmAcknowledgedInitialDirectSession(
+                        context = applicationContext,
+                        ownerUserId = ownerUserId,
+                        senderDeviceId = senderDeviceId,
+                        trustRepository = trustRepository,
+                        delivery = delivery,
+                        relayOrigin = relayOrigin,
+                    )
+                },
                 syncEncryptedDirectPreview = { delivery ->
                     if (delivery.groupId == null && delivery.recipientUserId != ownerUserId) {
                         EncryptedOlmMessagePreviewWorker.schedule(
@@ -601,6 +611,9 @@ class EncryptedOlmDeliveryWorker(
                         intent.conversationId + "/" + intent.messageId + ".",
                     error,
                 )
+                // This intent may have committed only part of its per-device fan-out.
+                // Do not advance any later direct-message ratchet until it is retried.
+                break
             }
         }
 

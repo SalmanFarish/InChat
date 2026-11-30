@@ -77,8 +77,10 @@ class OlmSenderRecipientRecoveryIntegrationTest {
                 targetUid: String,
                 deviceId: String,
                 keyId: String,
+                publishedOneTimeKeys: List<SignedOlmPreKey>,
                 scope: OlmPreKeyClaimScope,
             ): Boolean {
+                assertEquals(recipientBundle.oneTimeKeys, publishedOneTimeKeys)
                 assertEquals(conversationId, scope.conversationId)
                 assertEquals("direct", scope.conversationType)
                 assertEquals(recipientUserId, scope.conversationPeerUserId)
@@ -141,9 +143,9 @@ class OlmSenderRecipientRecoveryIntegrationTest {
                 ),
             )
             assertEquals(1, scheduleCalls)
-            assertEquals(
-                listOf(requireNotNull(recipientBundle.oneTimeKeys.firstOrNull()).keyId),
-                claimedPreKeyIds,
+            assertEquals(1, claimedPreKeyIds.size)
+            assertTrue(
+                recipientBundle.oneTimeKeys.any { it.keyId == claimedPreKeyIds.single() },
             )
 
             val deliveryId = sha256(

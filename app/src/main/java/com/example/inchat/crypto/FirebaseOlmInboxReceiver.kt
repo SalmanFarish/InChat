@@ -68,6 +68,7 @@ internal class FirebaseOlmInboxReceiver(
                         messageId = item.messageId,
                         encodedEnvelope = item.envelope,
                         receivedAtMillis = nextReceivedAtMillis,
+                        senderSequence = item.senderSequence,
                     )
                 }
                 outcomes[index] = ItemOutcome(registration = registration, failure = null)

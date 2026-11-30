@@ -15,7 +15,7 @@ import org.junit.Test
 
 class RoomOlmDeliveryQueueStoreTest {
     @Test
-    fun messageScopedClaimDoesNotLeaseAnotherMessageFromTheSameDeviceQueue() {
+    fun messageScopedClaimCannotSkipEarlierUnacceptedCiphertextForSameDevice() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val name = "olm-queue-message-scoped-claim-test.db"
         context.deleteDatabase(name)
@@ -25,8 +25,8 @@ class RoomOlmDeliveryQueueStoreTest {
             val queue = OlmDeliveryQueue(
                 RoomOlmDeliveryQueueStore(database, database.olmDeliveryQueueDao()),
             )
-            queue.enqueue("alice", "sender-device", "foreground-message", listOf(prepared("device-foreground")))
-            queue.enqueue("alice", "sender-device", "unrelated-message", listOf(prepared("device-unrelated")))
+            queue.enqueue("alice", "sender-device", "foreground-message", listOf(prepared("device-shared")))
+            queue.enqueue("alice", "sender-device", "unrelated-message", listOf(prepared("device-shared")))
 
             val foreground = queue.claimNext(
                 ownerUserId = "alice",
@@ -35,13 +35,91 @@ class RoomOlmDeliveryQueueStoreTest {
                 messageId = "foreground-message",
             )
             assertEquals("foreground-message", foreground?.messageId)
+            assertEquals(1L, foreground?.senderSequence)
             assertEquals(OlmDeliveryStatus.IN_FLIGHT, foreground?.status)
 
-            val background = queue.claimNext("alice", "sender-device", 10_000L)
-            assertEquals("unrelated-message", background?.messageId)
-            assertEquals(OlmDeliveryStatus.IN_FLIGHT, background?.status)
+            // A message-scoped foreground worker cannot bypass the earlier
+            // ciphertext while relay acceptance is still unknown.
+            assertNull(queue.claimNext("alice", "sender-device", 10_000L))
+
+            assertTrue(queue.markUploaded(requireNotNull(foreground), 10_000L))
+            val next = queue.claimNext(
+                ownerUserId = "alice",
+                senderDeviceId = "sender-device",
+                nowMillis = 10_001L,
+                messageId = "unrelated-message",
+            )
+            assertEquals("unrelated-message", next?.messageId)
+            assertEquals(2L, next?.senderSequence)
+            assertEquals(OlmDeliveryStatus.IN_FLIGHT, next?.status)
         } finally {
             database.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
+    fun senderSequenceDoesNotResetWhenAcknowledgedOutboxRowsAreDeletedOrDatabaseReopens() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "olm-queue-sequence-counter-persistence.db"
+        context.deleteDatabase(name)
+
+        val firstDatabase = Room.databaseBuilder(context, LocalChatDatabase::class.java, name)
+            .allowMainThreadQueries().build()
+        val firstQueue = OlmDeliveryQueue(
+            RoomOlmDeliveryQueueStore(firstDatabase, firstDatabase.olmDeliveryQueueDao()),
+        )
+        try {
+            assertEquals(
+                1,
+                firstQueue.enqueue(
+                    "alice",
+                    "sender-device",
+                    "first-message",
+                    listOf(prepared("recipient-device")),
+                ),
+            )
+            val first = requireNotNull(
+                firstQueue.claimNext("alice", "sender-device", 10_000L),
+            )
+            assertEquals(1L, first.senderSequence)
+            assertTrue(firstQueue.markUploaded(first, 10_000L))
+            val firstAck = OlmDeliveryAcknowledgement(
+                deliveryId = first.deliveryId,
+                recipientUserId = first.recipientUserId,
+                recipientDeviceId = first.recipientDeviceId,
+                messageId = first.messageId,
+                senderUserId = "alice",
+                senderDeviceId = "sender-device",
+            )
+            assertTrue(firstQueue.removeAcknowledgedDelivery(firstAck))
+            assertNull(firstDatabase.olmDeliveryQueueDao().getByDeliveryId(first.deliveryId))
+        } finally {
+            firstDatabase.close()
+        }
+
+        val secondDatabase = Room.databaseBuilder(context, LocalChatDatabase::class.java, name)
+            .allowMainThreadQueries().build()
+        try {
+            val secondQueue = OlmDeliveryQueue(
+                RoomOlmDeliveryQueueStore(secondDatabase, secondDatabase.olmDeliveryQueueDao()),
+            )
+            assertEquals(
+                1,
+                secondQueue.enqueue(
+                    "alice",
+                    "sender-device",
+                    "second-message",
+                    listOf(prepared("recipient-device")),
+                ),
+            )
+            val second = requireNotNull(
+                secondQueue.claimNext("alice", "sender-device", 20_000L),
+            )
+            assertEquals("second-message", second.messageId)
+            assertEquals(2L, second.senderSequence)
+        } finally {
+            secondDatabase.close()
             context.deleteDatabase(name)
         }
     }

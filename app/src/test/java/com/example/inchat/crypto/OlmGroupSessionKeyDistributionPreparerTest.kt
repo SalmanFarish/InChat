@@ -475,6 +475,7 @@ class OlmGroupSessionKeyDistributionPreparerTest {
             targetUid: String,
             deviceId: String,
             keyId: String,
+            publishedOneTimeKeys: List<SignedOlmPreKey>,
             scope: OlmPreKeyClaimScope,
         ): Boolean {
             claimedPreKeys += targetUid to deviceId

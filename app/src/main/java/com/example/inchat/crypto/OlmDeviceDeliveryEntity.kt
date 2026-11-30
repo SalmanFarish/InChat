@@ -1,5 +1,6 @@
 package com.example.inchat.crypto
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
@@ -12,6 +13,7 @@ import androidx.room.PrimaryKey
         Index(value = ["messageId"]),
         Index(value = ["ownerUserId", "senderDeviceId", "status", "nextAttemptAtMillis", "leaseUntilMillis"]),
         Index(value = ["ownerUserId", "senderDeviceId", "messageId", "recipientUserId", "recipientDeviceId"], unique = true),
+        Index(value = ["ownerUserId", "senderDeviceId", "recipientUserId", "recipientDeviceId", "senderSequence", "status"]),
     ],
 )
 data class OlmDeviceDeliveryEntity(
@@ -31,6 +33,7 @@ data class OlmDeviceDeliveryEntity(
     val nextAttemptAtMillis: Long,
     val leaseUntilMillis: Long,
     val lastError: String?,
+    @ColumnInfo(defaultValue = "0") val senderSequence: Long = 0L,
 )
 
 internal fun QueuedOlmDeviceDelivery.toEntity() = OlmDeviceDeliveryEntity(
@@ -50,6 +53,7 @@ internal fun QueuedOlmDeviceDelivery.toEntity() = OlmDeviceDeliveryEntity(
     nextAttemptAtMillis = nextAttemptAtMillis,
     leaseUntilMillis = leaseUntilMillis,
     lastError = lastError,
+    senderSequence = senderSequence,
 )
 
 internal fun OlmDeviceDeliveryEntity.toDelivery() = QueuedOlmDeviceDelivery(
@@ -69,4 +73,5 @@ internal fun OlmDeviceDeliveryEntity.toDelivery() = QueuedOlmDeviceDelivery(
     nextAttemptAtMillis = nextAttemptAtMillis,
     leaseUntilMillis = leaseUntilMillis,
     lastError = lastError,
+    senderSequence = senderSequence,
 )

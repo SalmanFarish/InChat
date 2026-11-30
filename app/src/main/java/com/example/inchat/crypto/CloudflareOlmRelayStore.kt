@@ -171,7 +171,8 @@ internal class CloudflareOlmRelayStore(
         require(DELIVERY_PATTERN.matches(deliveryId)) { "Delivery ID has an invalid format." }
         val senderUid = fields["senderUid"] as? String
             ?: error("Encrypted delivery sender account is missing.")
-        require(fields.keys == DIRECT_INBOX_FIELDS || fields.keys == GROUP_INBOX_FIELDS) {
+        require(fields.keys == DIRECT_INBOX_FIELDS || fields.keys == GROUP_INBOX_FIELDS ||
+            fields.keys == LEGACY_DIRECT_INBOX_FIELDS || fields.keys == LEGACY_GROUP_INBOX_FIELDS) {
             "Encrypted delivery contains missing or unexpected routing fields."
         }
         require(UID_PATTERN.matches(senderUid)) { "Sender account ID has an invalid format." }
@@ -183,7 +184,7 @@ internal class CloudflareOlmRelayStore(
         require(MESSAGE_PATTERN.matches(fields["messageId"] as? String ?: "")) {
             "Message ID has an invalid format."
         }
-        require(fields["conversationType"] == if (fields.keys == GROUP_INBOX_FIELDS) "group" else "direct") {
+        require(fields["conversationType"] == if (fields.keys == GROUP_INBOX_FIELDS || fields.keys == LEGACY_GROUP_INBOX_FIELDS) "group" else "direct") {
             "Encrypted delivery conversation type does not match its routing fields."
         }
 
@@ -433,9 +434,12 @@ internal class CloudflareOlmRelayStore(
         val MESSAGE_PATTERN = Regex("[A-Za-z0-9_-]{1,128}")
         val DELIVERY_PATTERN = Regex("[A-Fa-f0-9]{64}")
         val CURSOR_PATTERN = Regex("\\d{1,16}")
-        val BASE_INBOX_FIELDS = setOf(
+        val LEGACY_BASE_INBOX_FIELDS = setOf(
             "senderUid", "senderDeviceId", "messageId", "envelope", "conversationType", "conversationId",
         )
+        val BASE_INBOX_FIELDS = LEGACY_BASE_INBOX_FIELDS + "senderSequence"
+        val LEGACY_DIRECT_INBOX_FIELDS = LEGACY_BASE_INBOX_FIELDS + "conversationPeerUserId"
+        val LEGACY_GROUP_INBOX_FIELDS = LEGACY_BASE_INBOX_FIELDS + setOf("groupId", "membershipEpoch")
         val DIRECT_INBOX_FIELDS = BASE_INBOX_FIELDS + "conversationPeerUserId"
         val GROUP_INBOX_FIELDS = BASE_INBOX_FIELDS + setOf("groupId", "membershipEpoch")
         val ACK_FIELDS = setOf("recipientUid", "recipientDeviceId", "messageId", "acknowledgedAt")

@@ -273,6 +273,20 @@ class EncryptedOlmMessageWakeWorker(
             )
         }
 
+        fun cancel(
+            context: Context,
+            ownerUserId: String,
+            senderDeviceId: String,
+            deliveryId: String,
+        ) {
+            if (!ownerUserId.matches(USER_ID_PATTERN) ||
+                !senderDeviceId.matches(DEVICE_ID_PATTERN) ||
+                !deliveryId.matches(DELIVERY_ID_PATTERN)
+            ) return
+            WorkManager.getInstance(context.applicationContext)
+                .cancelUniqueWork(workName(ownerUserId, senderDeviceId, deliveryId))
+        }
+
         private fun workName(ownerUserId: String, senderDeviceId: String, deliveryId: String): String =
             "encrypted-olm-message-wakeup-" + ownerUserId + "-" + senderDeviceId + "-" + deliveryId
     }

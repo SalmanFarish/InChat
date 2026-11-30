@@ -170,6 +170,7 @@ internal class OlmGroupSessionKeyDistributionPreparer(
                             targetUid = target.userId,
                             deviceId = target.device.deviceId,
                             keyId = candidate.keyId,
+                            publishedOneTimeKeys = target.device.oneTimeKeys,
                             scope = OlmPreKeyClaimScope.group(
                                 groupId = groupId,
                                 membershipEpoch = membershipEpoch,

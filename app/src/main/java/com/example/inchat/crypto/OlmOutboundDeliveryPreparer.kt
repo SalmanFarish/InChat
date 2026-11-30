@@ -11,14 +11,37 @@ internal data class PreparedOlmDelivery(
 /**
  * Coordinates the first outbound Olm message to one device.
  *
- * It reads the signed public directory, atomically claims one published OTK when
- * available, and falls back to the signed fallback key only when every OTK is
- * already claimed. No plaintext or private key is written to Firebase.
+ * It uses a small, deterministic sample of the signed public directory, atomically
+ * claims an available OTK, and uses the signed reusable fallback key when the
+ * bounded sample is unavailable. No plaintext or private key is written to Firebase.
  *
  * This prepares one authenticated per-device ciphertext envelope. The live
  * direct-message coordinator commits the complete prepared fan-out to the
  * durable Room outbox; this class itself never transmits application messages.
  */
+/**
+ * Keep secure first-message setup bounded. RTDB key claims are multiple network
+ * operations, so probing an entire 20-key bundle serially can stall a send.
+ * A small deterministic sample preserves OTK use when available; the signed
+ * fallback key is the protocol-supported path when sampled keys are already claimed.
+ */
+internal const val MAX_ONE_TIME_PREKEY_CLAIM_ATTEMPTS = 3
+
+internal fun selectOneTimePrekeyClaimCandidates(
+    oneTimeKeys: List<SignedOlmPreKey>,
+    senderUserId: String,
+    messageId: String,
+    recipientDeviceId: String,
+): List<SignedOlmPreKey> {
+    if (oneTimeKeys.isEmpty()) return emptyList()
+    val seed = "$senderUserId|$messageId|$recipientDeviceId".hashCode()
+    val startIndex = (seed and Int.MAX_VALUE) % oneTimeKeys.size
+    val count = minOf(MAX_ONE_TIME_PREKEY_CLAIM_ATTEMPTS, oneTimeKeys.size)
+    return List(count) { offset ->
+        oneTimeKeys[(startIndex + offset) % oneTimeKeys.size]
+    }
+}
+
 internal fun interface OlmFirstMessagePreparer {
     suspend fun prepareFirstMessage(
         payload: OlmAuthenticatedMessagePayload,
@@ -110,6 +133,7 @@ internal interface OlmOutboundKeyDirectory {
         targetUid: String,
         deviceId: String,
         keyId: String,
+        publishedOneTimeKeys: List<SignedOlmPreKey>,
         scope: OlmPreKeyClaimScope,
     ): Boolean
 }
@@ -118,8 +142,14 @@ internal interface OlmOutboundKeyDirectory {
 internal interface OlmOutboundSessionRepository {
     val localDeviceId: String
 
-    /** Return only a session already confirmed by a message from this exact device identity. */
+    /** Legacy/group lookup; direct messaging uses the relay-confirmed lookup below. */
     fun findEstablishedOutboundSession(remoteDevice: PublicDeviceKeyBundle): String? = null
+
+    /** Must match both the verified peer identity and the active mailbox FIFO. */
+    fun findRelayConfirmedOutboundSession(
+        remoteDevice: PublicDeviceKeyBundle,
+        relayOrigin: OlmRelayOrigin,
+    ): String? = findEstablishedOutboundSession(remoteDevice)
 
     fun createOutboundSession(remoteDevice: PublicDeviceKeyBundle, remotePreKey: SignedOlmPreKey): String
     fun encryptAuthenticatedEnvelope(sessionId: String, payload: OlmAuthenticatedMessagePayload): String
@@ -129,6 +159,7 @@ internal class OlmOutboundDeliveryPreparer(
     private val directory: OlmOutboundKeyDirectory,
     private val sessions: OlmOutboundSessionRepository,
     private val trustVerifier: OlmDeviceTrustVerifier,
+    private val expectedRelayOrigin: OlmRelayOrigin = OlmRelayOrigin.FIREBASE,
 ) : OlmFirstMessagePreparer {
     /** Prepare an initial prekey envelope for exactly one target device. */
     override suspend fun prepareFirstMessage(
@@ -164,30 +195,45 @@ internal class OlmOutboundDeliveryPreparer(
             "Recipient device identity changed. Encrypted delivery is blocked to protect this conversation"
         }
 
-        // Reuse only a session that has received a message from this exact
-        // signed device identity. An unconfirmed first-send session is not reused:
-        // until its peer reply arrives, every new message gets an independent
-        // pre-key handshake and remains independently decryptable on arrival.
-        val establishedSessionId = sessions.findEstablishedOutboundSession(remoteDevice)
+        // A direct session is reusable only after the recipient's durable
+        // ciphertext-receipt ACK has been reconciled and the session is bound to
+        // the same relay FIFO. Unmarked legacy sessions take one fresh handshake;
+        // they are never silently moved between independently ordered mailboxes.
+        val establishedSessionId = sessions.findRelayConfirmedOutboundSession(
+            remoteDevice = remoteDevice,
+            relayOrigin = expectedRelayOrigin,
+        )
         val sessionId = establishedSessionId ?: run {
+            val claimScope = OlmPreKeyClaimScope.direct(
+                conversationId = payload.conversationId,
+                peerUserId = payload.conversationPeerUserId,
+            )
+            val candidates = selectOneTimePrekeyClaimCandidates(
+                oneTimeKeys = remoteDevice.oneTimeKeys,
+                senderUserId = payload.senderUserId,
+                messageId = payload.messageId,
+                recipientDeviceId = recipientDeviceId,
+            )
             var claimedPreKey: SignedOlmPreKey? = null
-            for (candidate in remoteDevice.oneTimeKeys) {
+            for (candidate in candidates) {
                 if (directory.claimOneTimePreKey(
-                        recipientUserId,
-                        recipientDeviceId,
-                        candidate.keyId,
-                        OlmPreKeyClaimScope.direct(
-                            conversationId = payload.conversationId,
-                            peerUserId = payload.conversationPeerUserId,
-                        ),
+                        targetUid = recipientUserId,
+                        deviceId = recipientDeviceId,
+                        keyId = candidate.keyId,
+                        // Reuse the already signature-verified directory snapshot.
+                        // The old implementation fetched this same key list again
+                        // for every candidate claim.
+                        publishedOneTimeKeys = remoteDevice.oneTimeKeys,
+                        scope = claimScope,
                     )) {
                     claimedPreKey = candidate
                     break
                 }
             }
 
-            // The signed fallback key is reusable and remains safe as a last resort
-            // when all one-time keys have already been atomically claimed.
+            // Do not scan all 20 OTKs over the network. If this message's small,
+            // deterministic sample is already claimed, the signed fallback is the
+            // intended reusable prekey path and avoids serial claim latency.
             val selectedPreKey = claimedPreKey ?: requireNotNull(remoteDevice.fallbackKey) {
                 "Recipient device has no signed fallback prekey"
             }

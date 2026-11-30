@@ -117,6 +117,73 @@ internal class OlmSessionRepository(
     }
 
     /**
+     * Find a direct session only after its initial ciphertext was durably
+     * acknowledged, and only when subsequent deliveries use that same FIFO relay.
+     * Pre-migration sessions intentionally miss and establish one fresh handshake.
+     */
+    override fun findRelayConfirmedOutboundSession(
+        remoteDevice: PublicDeviceKeyBundle,
+        relayOrigin: OlmRelayOrigin,
+    ): String? {
+        verifyRemoteDevice(remoteDevice)
+        require(remoteDevice.deviceId != localBundle.deviceId) {
+            "Cannot reuse an Olm session with this same device"
+        }
+        val relayRoute = relayRouteForSessionReuse(relayOrigin)
+        return withLocalStore { store ->
+            val sessionId = requireNotNull(
+                NativeCryptoBridge.nativeFindRelayConfirmedOutboundOlmSession(
+                    store,
+                    localBundle.deviceId,
+                    remoteDevice.curve25519IdentityKey,
+                    relayRoute,
+                ),
+            ) {
+                "Could not inspect relay-confirmed Olm session state"
+            }
+            sessionId.takeIf { it.isNotBlank() }
+        }
+    }
+
+    /** Bind the session only after reconciling the exact recipient receipt ACK. */
+    fun confirmOutboundSessionRelay(
+        remoteDevice: PublicDeviceKeyBundle,
+        sessionId: String,
+        relayOrigin: OlmRelayOrigin,
+    ) {
+        verifyRemoteDevice(remoteDevice)
+        require(remoteDevice.deviceId != localBundle.deviceId) {
+            "Cannot confirm an Olm session with this same device"
+        }
+        require(sessionId.isNotBlank() && sessionId.length <= MAX_SESSION_ID_LENGTH) {
+            "Olm session ID has an invalid format"
+        }
+        val relayRoute = relayRouteForSessionReuse(relayOrigin)
+        check(
+            withLocalStore { store ->
+                NativeCryptoBridge.nativeConfirmOutboundOlmSessionRelay(
+                    store,
+                    localBundle.deviceId,
+                    sessionId,
+                    remoteDevice.curve25519IdentityKey,
+                    relayRoute,
+                )
+            },
+        ) {
+            "Could not bind the acknowledged Olm session to its verified peer and relay"
+        }
+    }
+
+    private fun relayRouteForSessionReuse(relayOrigin: OlmRelayOrigin): String =
+        when (relayOrigin) {
+            OlmRelayOrigin.FIREBASE -> "firebase"
+            OlmRelayOrigin.CLOUDFLARE -> "cloudflare"
+            OlmRelayOrigin.BOTH -> error(
+                "An Olm session cannot be bound to multiple independent relay sequences",
+            )
+        }
+
+    /**
      * Encrypt and wrap an Olm wire message for a specific recipient device.
      * The envelope is transport metadata plus ciphertext; it is not a signature.
      */

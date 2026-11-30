@@ -21,6 +21,7 @@ internal data class FirebaseOlmInboxItem(
     val conversationType: String? = null,
     val conversationPeerUserId: String? = null,
     val relayOrigin: OlmRelayOrigin = OlmRelayOrigin.FIREBASE,
+    val senderSequence: Long = 0L,
 )
 
 internal data class FirebaseOlmRelayRecord(
@@ -298,6 +299,7 @@ internal class FirebaseOlmEnvelopeTransport(
             "envelope" to delivery.envelope,
             "conversationType" to conversationType,
             "conversationId" to conversationId,
+            "senderSequence" to delivery.senderSequence,
         ) + if (delivery.groupId == null) mapOf(
             "conversationPeerUserId" to delivery.conversationPeerUserId,
         ) else if (delivery.groupId != null && delivery.membershipEpoch != null) mapOf(
@@ -323,8 +325,14 @@ internal class FirebaseOlmEnvelopeTransport(
         require(DEVICE_PATTERN.matches(deviceId)) { "Device ID has an invalid format" }
         val records = relayStore.readInbox(uid, deviceId)
         requireAuthenticatedUserId(uid)
-        return records.mapNotNull { parseInboxItem(it, deviceId) }
-            .sortedBy { it.deliveryId }
+        val parsed = records.mapNotNull { parseInboxItem(it, deviceId) }
+        // RTDB child keys are delivery hashes, not ratchet order. Legacy
+        // rows predate sequence migration; drain them before the newly
+        // sequenced stream, then sort that stream explicitly.
+        return parsed.groupBy { it.senderUid to it.senderDeviceId }.values.flatMap { stream ->
+            stream.filter { it.senderSequence <= 0L } +
+                stream.filter { it.senderSequence > 0L }.sortedBy { it.senderSequence }
+        }
     }
 
     /**
@@ -432,7 +440,8 @@ internal class FirebaseOlmEnvelopeTransport(
     ): FirebaseOlmInboxItem? = runCatching {
         val deliveryId = requireNotNull(record.deliveryId)
         val fields = record.fields
-        require(fields.keys == DIRECT_INBOX_FIELDS || fields.keys == GROUP_INBOX_FIELDS) {
+        require(fields.keys == DIRECT_INBOX_FIELDS || fields.keys == GROUP_INBOX_FIELDS ||
+            fields.keys == LEGACY_DIRECT_INBOX_FIELDS || fields.keys == LEGACY_GROUP_INBOX_FIELDS) {
             "Encrypted inbox item has missing or unexpected fields"
         }
         val senderUid = fields["senderUid"] as? String
@@ -454,6 +463,17 @@ internal class FirebaseOlmEnvelopeTransport(
             ?: error("Encrypted inbox conversation type is invalid")
         val conversationId = fields["conversationId"] as? String
             ?: error("Encrypted inbox conversation ID is invalid")
+        val senderSequence = if ("senderSequence" in fields) {
+            val value = fields["senderSequence"] as? Number
+                ?: error("Encrypted inbox sender sequence is invalid")
+            val numeric = value.toDouble()
+            require(
+                numeric.isFinite() && numeric > 0.0 &&
+                    numeric <= 9_007_199_254_740_991.0 &&
+                    numeric == numeric.toLong().toDouble()
+            )
+            numeric.toLong()
+        } else 0L
         val conversationPeerUserId = fields["conversationPeerUserId"] as? String
         val groupId = fields["groupId"] as? String
         val membershipEpochNumber = fields["membershipEpoch"] as? Number
@@ -461,7 +481,7 @@ internal class FirebaseOlmEnvelopeTransport(
         require(UID_PATTERN.matches(requireAuthenticatedUserId()))
         if (conversationType == "direct") {
             val recipientUid = requireAuthenticatedUserId()
-            require(fields.keys == DIRECT_INBOX_FIELDS)
+            require(fields.keys == DIRECT_INBOX_FIELDS || fields.keys == LEGACY_DIRECT_INBOX_FIELDS)
             require(groupId == null && membershipEpoch == null)
             require(conversationPeerUserId != null && UID_PATTERN.matches(conversationPeerUserId))
             require(conversationPeerUserId != senderUid &&
@@ -469,7 +489,7 @@ internal class FirebaseOlmEnvelopeTransport(
             require(conversationId == OlmAuthenticatedMessagePayloadCodec.directConversationId(senderUid, conversationPeerUserId))
         } else {
             require(conversationType == "group")
-            require(fields.keys == GROUP_INBOX_FIELDS)
+            require(fields.keys == GROUP_INBOX_FIELDS || fields.keys == LEGACY_GROUP_INBOX_FIELDS)
             require(groupId != null && GROUP_PATTERN.matches(groupId))
             require(conversationId == groupId && membershipEpochNumber != null &&
                 membershipEpoch != null && membershipEpoch > 0L &&
@@ -480,11 +500,15 @@ internal class FirebaseOlmEnvelopeTransport(
         FirebaseOlmInboxItem(
             deliveryId, senderUid, senderDeviceId, messageId, envelope,
             groupId, membershipEpoch, conversationId, conversationType, conversationPeerUserId,
+            senderSequence = senderSequence,
         )
     }.getOrNull()
 
     private companion object {
-        val BASE_INBOX_FIELDS = setOf("senderUid", "senderDeviceId", "messageId", "envelope", "conversationType", "conversationId")
+        val LEGACY_BASE_INBOX_FIELDS = setOf("senderUid", "senderDeviceId", "messageId", "envelope", "conversationType", "conversationId")
+        val BASE_INBOX_FIELDS = LEGACY_BASE_INBOX_FIELDS + "senderSequence"
+        val LEGACY_DIRECT_INBOX_FIELDS = LEGACY_BASE_INBOX_FIELDS + "conversationPeerUserId"
+        val LEGACY_GROUP_INBOX_FIELDS = LEGACY_BASE_INBOX_FIELDS + setOf("groupId", "membershipEpoch")
         val DIRECT_INBOX_FIELDS = BASE_INBOX_FIELDS + "conversationPeerUserId"
         val GROUP_INBOX_FIELDS = BASE_INBOX_FIELDS + setOf("groupId", "membershipEpoch")
         val GROUP_PATTERN = Regex("[A-Za-z0-9_-]{1,128}")

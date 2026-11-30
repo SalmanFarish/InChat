@@ -22,7 +22,11 @@ class TestStorage {
     this.sql = {
       exec: (query, ...bindings) => {
         const normalized = query.trim();
-        if (/^(CREATE|DROP|ALTER|PRAGMA)\b/i.test(normalized)) {
+        if (/^PRAGMA\b/i.test(normalized)) {
+          const statement = this.database.prepare(query);
+          return { toArray: () => statement.all(...bindings) };
+        }
+        if (/^(CREATE|DROP|ALTER)\b/i.test(normalized)) {
           this.database.exec(query);
           return { toArray: () => [] };
         }
@@ -86,6 +90,7 @@ function directDelivery(overrides = {}) {
     conversationType: "direct",
     conversationId: "alice_bob",
     conversationPeerUserId: "bob",
+    senderSequence: 7,
     ...overrides,
   };
 }
@@ -158,6 +163,7 @@ function apiEnqueueBody(overrides = {}) {
     conversationType: "direct",
     conversationId: "alice_bob",
     conversationPeerUserId: "bob",
+    senderSequence: 7,
     ...overrides,
   };
 }
@@ -175,6 +181,18 @@ test("authenticated direct enqueue stores ciphertext in the recipient-device mai
   assert.equal(page.items[0].envelope, envelope);
   assert.equal(page.items[0].senderUid, "alice");
   assert.equal(page.items[0].conversationId, "alice_bob");
+  assert.equal(page.items[0].senderSequence, 7);
+});
+
+test("legacy enqueue payloads remain accepted without sender sequence", async () => {
+  const state = workerFixture();
+  const legacyBody = apiEnqueueBody();
+  delete legacyBody.senderSequence;
+  const response = await state.dispatch("/v1/olm/mailbox/enqueue", "POST", legacyBody);
+  assert.equal(response.status, 200);
+  const inbox = await state.dispatch("/v1/olm/mailbox/inbox?deviceId=bob-device", "GET", undefined, "bob");
+  const item = (await json(inbox)).items[0];
+  assert.equal(Object.prototype.hasOwnProperty.call(item, "senderSequence"), false);
 });
 
 test("exact enqueue retries preserve the original server expiry", async () => {
@@ -262,6 +280,12 @@ test("delivery ID reuse with changed ciphertext is rejected", async () => {
     envelope: changedEnvelope,
   });
   assert.equal(conflict.status, 409);
+
+  const sequenceConflict = await state.dispatch("/v1/olm/mailbox/enqueue", "POST", {
+    ...body,
+    senderSequence: 8,
+  });
+  assert.equal(sequenceConflict.status, 409);
 });
 
 test("mailbox rejects blocked conversations and unpublished recipient devices", async () => {

@@ -141,23 +141,38 @@ internal class PartitionedOlmEnvelopeTransport(
     ): List<FirebaseOlmInboxItem> {
         val firebaseById = firebaseItems.associateBy(FirebaseOlmInboxItem::deliveryId)
         val cloudflareById = cloudflareItems.associateBy(FirebaseOlmInboxItem::deliveryId)
-        return buildList {
-            (firebaseById.keys + cloudflareById.keys).sorted().forEach { id ->
-                val firebaseItem = firebaseById[id]
-                val cloudflareItem = cloudflareById[id]
-                when {
-                    firebaseItem == null -> add(requireNotNull(cloudflareItem))
-                    cloudflareItem == null -> add(firebaseItem)
-                    firebaseItem.copy(relayOrigin = OlmRelayOrigin.FIREBASE) ==
-                        cloudflareItem.copy(relayOrigin = OlmRelayOrigin.FIREBASE) ->
-                        add(firebaseItem.copy(relayOrigin = OlmRelayOrigin.BOTH))
-                    else -> {
-                        // Never select one ciphertext when a deterministic ID collides.
-                        add(firebaseItem)
-                        add(cloudflareItem)
-                    }
+        val cloudflareIds = cloudflareById.keys
+        val conflictingIds = cloudflareIds.filterTo(mutableSetOf()) { id ->
+            val firebaseItem = firebaseById[id] ?: return@filterTo false
+            val cloudflareItem = cloudflareById.getValue(id)
+            firebaseItem.copy(relayOrigin = OlmRelayOrigin.FIREBASE) !=
+                cloudflareItem.copy(relayOrigin = OlmRelayOrigin.FIREBASE)
+        }
+
+        val merged = buildList {
+            // Collapse exact duplicates, but keep conflicting same-ID ciphertexts
+            // visible so the inbound receipt ledger can reject the collision.
+            cloudflareItems.forEach { cloudflareItem ->
+                val firebaseItem = firebaseById[cloudflareItem.deliveryId]
+                if (firebaseItem != null && cloudflareItem.deliveryId !in conflictingIds) {
+                    add(cloudflareItem.copy(relayOrigin = OlmRelayOrigin.BOTH))
+                } else {
+                    add(cloudflareItem)
                 }
             }
+            firebaseItems.forEach { firebaseItem ->
+                if (firebaseItem.deliveryId !in cloudflareIds || firebaseItem.deliveryId in conflictingIds) {
+                    add(firebaseItem)
+                }
+            }
+        }
+
+        // A sender-device ratchet can have deliveries on both relays during
+        // migration. Sort across the combined set, not just within each relay.
+        // Legacy rows predate the monotonic sequence and must drain first.
+        return merged.groupBy { it.senderUid to it.senderDeviceId }.values.flatMap { stream ->
+            stream.filter { it.senderSequence <= 0L } +
+                stream.filter { it.senderSequence > 0L }.sortedBy { it.senderSequence }
         }
     }
 

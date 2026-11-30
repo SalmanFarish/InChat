@@ -82,7 +82,7 @@ class RoomOlmGroupMessageCommitAtomicityTest {
         try {
             queue.enqueue(commit.ownerUserId, commit.senderDeviceId, commit.messageId,
                 listOf(first, prepared("carol-tablet")), commit)
-        } catch (_: IllegalStateException) { rejected = true }
+        } catch (_: RuntimeException) { rejected = true }
         assertTrue(rejected)
         assertNull(dao.getOutgoingGroupCommit(commit.ownerUserId, commit.groupId, commit.messageId))
         assertEquals(1, dao.getTargetStatesForDistribution(

@@ -46,6 +46,40 @@ class OlmInboundDeliveryLedgerTest {
     }
 
     @Test
+    fun senderSequenceSurvivesDuplicateReceiptAndConflictingSequenceIsRejected() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val name = "olm-inbound-sequence-test.db"
+        context.deleteDatabase(name)
+        val db = Room.databaseBuilder(context, LocalChatDatabase::class.java, name)
+            .allowMainThreadQueries().build()
+        try {
+            val dao = db.olmInboundReceiptDao()
+            val ledger = OlmInboundDeliveryLedger(dao, "recipient", "receiver-device")
+            val encoded = envelope("receiver-device", "sender-device", 71)
+            assertEquals(
+                OlmInboundRegistration.NEW,
+                ledger.register("alice", "sequence-message", encoded, 100L, senderSequence = 41L),
+            )
+            val receiptId = olmInboundReceiptId(
+                "recipient", "alice", "sender-device", "sequence-message", "receiver-device",
+            )
+            assertEquals(41L, dao.getByReceiptId(receiptId)?.senderSequence)
+            assertEquals(
+                OlmInboundRegistration.PENDING_RETRY,
+                ledger.register("alice", "sequence-message", encoded, 200L, senderSequence = 41L),
+            )
+            assertEquals(
+                OlmInboundRegistration.CONFLICT,
+                ledger.register("alice", "sequence-message", encoded, 201L, senderSequence = 42L),
+            )
+            assertEquals(41L, dao.getByReceiptId(receiptId)?.senderSequence)
+        } finally {
+            db.close()
+            context.deleteDatabase(name)
+        }
+    }
+
+    @Test
     fun finalizedAndRejectedReceiptsRemainTerminalAcrossDuplicateDelivery() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val name = "olm-inbound-terminal-receipts-test.db"

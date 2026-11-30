@@ -61,6 +61,41 @@ class EncryptedDirectPendingMessageRepositoryTest {
     }
 
     @Test
+    fun foregroundCanCommitOnlyTheOldestAccountPendingIntent() = runBlocking {
+        // Insert the newer send first to ensure ordering comes from the durable
+        // sentAtMillis index, not Room insertion order.
+        repository.savePendingOutgoingIntent(
+            "alice", "alice_bob", "bob", "message-newer", 200L, "newer",
+        )
+        repository.savePendingOutgoingIntent(
+            "alice", "alice_bob", "bob", "message-older", 100L, "older",
+        )
+
+        assertFalse(
+            repository.isOldestPendingOutgoingIntent(
+                "alice", "alice_bob", "message-newer",
+            ),
+        )
+        assertTrue(
+            repository.isOldestPendingOutgoingIntent(
+                "alice", "alice_bob", "message-older",
+            ),
+        )
+
+        assertEquals(
+            1,
+            repository.deletePendingOutgoingIntent(
+                "alice", "alice_bob", "message-older",
+            ),
+        )
+        assertTrue(
+            repository.isOldestPendingOutgoingIntent(
+                "alice", "alice_bob", "message-newer",
+            ),
+        )
+    }
+
+    @Test
     fun metadataTamperingAndMessageIdCollisionAreRejected() = runBlocking {
         val text = "authenticated pending content"
         repository.savePendingOutgoingIntent("alice", "alice_bob", "bob", "message-2", 200L, text)

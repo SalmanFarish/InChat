@@ -7,6 +7,50 @@ import org.junit.Test
 
 class ForegroundInboxReconnectPolicyTest {
     @Test
+    fun directInboxWakeRequiresExactForegroundAccountAndDeviceScope() {
+        assertTrue(
+            isForegroundInboxWakeInScope(
+                isForeground = true,
+                activeOwnerUserId = "alice",
+                expectedOwnerUserId = "alice",
+                activeDeviceId = "alice-phone",
+                expectedDeviceId = "alice-phone",
+                authenticatedUserId = "alice",
+            ),
+        )
+        assertFalse(
+            isForegroundInboxWakeInScope(
+                isForeground = false,
+                activeOwnerUserId = "alice",
+                expectedOwnerUserId = "alice",
+                activeDeviceId = "alice-phone",
+                expectedDeviceId = "alice-phone",
+                authenticatedUserId = "alice",
+            ),
+        )
+        assertFalse(
+            isForegroundInboxWakeInScope(
+                isForeground = true,
+                activeOwnerUserId = "alice",
+                expectedOwnerUserId = "alice",
+                activeDeviceId = "alice-tablet",
+                expectedDeviceId = "alice-phone",
+                authenticatedUserId = "alice",
+            ),
+        )
+        assertFalse(
+            isForegroundInboxWakeInScope(
+                isForeground = true,
+                activeOwnerUserId = "alice",
+                expectedOwnerUserId = "alice",
+                activeDeviceId = "alice-phone",
+                expectedDeviceId = "alice-phone",
+                authenticatedUserId = "bob",
+            ),
+        )
+    }
+
+    @Test
     fun acknowledgementWakeRequiresExactForegroundAccountAndDeviceScope() {
         assertTrue(
             isForegroundAcknowledgementWakeInScope(

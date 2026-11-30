@@ -994,6 +994,10 @@ test("account deletion lock prevents new prekey claims and reverse-index entries
     await set(ref(context.database(), "accountDeletionLocks/bob"), true);
   });
   await assertFails(set(
+    ref(bobDb, "deviceKeyClaimsByClaimant/bob/alice/device-alice-1/one-time-1"),
+    true,
+  ));
+  await assertFails(set(
     ref(bobDb, "deviceKeyClaimsByClaimant/bob/alice/device-alice-1/one-time-2"),
     true,
   ));
@@ -1010,6 +1014,9 @@ test("a prekey claim requires a claimant-owned reverse index and users cannot ed
   const indexPath = "deviceKeyClaimsByClaimant/bob/alice/device-alice-1/one-time-1";
 
   await assertFails(set(ref(bobDb, path), directPreKeyClaim("bob", "alice")));
+  await assertSucceeds(set(ref(bobDb, indexPath), true));
+  // A lost client acknowledgement can safely retry the same marker without
+  // first reading it back from RTDB.
   await assertSucceeds(set(ref(bobDb, indexPath), true));
   await assertSucceeds(set(ref(bobDb, path), directPreKeyClaim("bob", "alice")));
   await assertSucceeds(get(ref(bobDb, "deviceKeyClaimsByClaimant/bob")));

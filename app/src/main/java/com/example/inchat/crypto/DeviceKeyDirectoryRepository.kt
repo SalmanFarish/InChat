@@ -223,6 +223,7 @@ internal class DeviceKeyDirectoryRepository(
         targetUid: String,
         deviceId: String,
         keyId: String,
+        publishedOneTimeKeys: List<SignedOlmPreKey>,
         scope: OlmPreKeyClaimScope,
     ): Boolean {
         val claimantUid = requireNotNull(auth.currentUser?.uid) {
@@ -233,15 +234,11 @@ internal class DeviceKeyDirectoryRepository(
         require(DEVICE_ID_REGEX.matches(deviceId)) { "Device ID has an invalid format" }
         require(KEY_ID_REGEX.matches(keyId)) { "Prekey ID has an invalid format" }
 
-        val publishedKeys = database.reference
-            .child(ROOT_NODE)
-            .child(targetUid)
-            .child(deviceId)
-            .child("oneTimeKeys")
-            .get()
-            .await()
-        require(publishedKeys.children.any {
-            it.child("keyId").getValue(String::class.java) == keyId
+        // The caller passes the exact signed bundle snapshot already fetched
+        // from this directory. Re-reading oneTimeKeys for each candidate turned
+        // a 20-key scan into up to 20 extra serial network reads.
+        require(publishedOneTimeKeys.any {
+            it.keyKind == "one_time" && it.keyId == keyId
         }) {
             "The requested one-time prekey is not in the published device bundle"
         }
@@ -259,10 +256,9 @@ internal class DeviceKeyDirectoryRepository(
             .child(targetUid)
             .child(deviceId)
             .child(keyId)
-        val existingIndex = claimantIndexReference.get().await()
-        if (existingIndex.getValue(Boolean::class.java) != true) {
-            claimantIndexReference.setValue(true).await()
-        }
+        // Rules allow an owner to write the same true marker again. This keeps
+        // interrupted retries idempotent without a read-before-write round trip.
+        claimantIndexReference.setValue(true).await()
 
         val claimReference = database.reference
             .child(CLAIMS_NODE)
@@ -306,8 +302,21 @@ internal class DeviceKeyDirectoryRepository(
         val device = getUserDevices(targetUid).firstOrNull { it.deviceId == deviceId }
             ?: return null
 
-        for (prekey in device.oneTimeKeys) {
-            if (claimOneTimePreKey(targetUid, deviceId, prekey.keyId, scope)) {
+        val candidates = selectOneTimePrekeyClaimCandidates(
+            oneTimeKeys = device.oneTimeKeys,
+            senderUserId = authenticatedUserId,
+            messageId = scope.conversationId,
+            recipientDeviceId = deviceId,
+        )
+        for (prekey in candidates) {
+            if (claimOneTimePreKey(
+                    targetUid = targetUid,
+                    deviceId = deviceId,
+                    keyId = prekey.keyId,
+                    publishedOneTimeKeys = device.oneTimeKeys,
+                    scope = scope,
+                )
+            ) {
                 return prekey
             }
         }

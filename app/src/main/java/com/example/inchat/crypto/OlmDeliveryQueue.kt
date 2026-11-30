@@ -56,6 +56,7 @@ internal data class QueuedOlmDeviceDelivery(
     val nextAttemptAtMillis: Long = 0,
     val leaseUntilMillis: Long = 0,
     val lastError: String? = null,
+    val senderSequence: Long = 0L,
 )
 
 /** Non-secret identity metadata atomically committed with a group-message Olm fan-out. */
@@ -119,6 +120,9 @@ internal interface OlmDeliveryQueueStore {
 
     /** Check all immutable delivery identity fields, independent of queue status. */
     fun hasMatchingDelivery(acknowledgement: OlmDeliveryAcknowledgement): Boolean
+
+    /** Return the exact immutable outbox delivery for receipt-ACK session confirmation. */
+    fun findMatchingDelivery(acknowledgement: OlmDeliveryAcknowledgement): QueuedOlmDeviceDelivery? = null
 
     /** Delete only the row matching all immutable delivery identity fields. */
     fun removeAcknowledgedDelivery(acknowledgement: OlmDeliveryAcknowledgement): Boolean
@@ -299,6 +303,10 @@ internal class OlmDeliveryQueue(
     /** Check that an acknowledgement exactly identifies a durable outbox row. */
     fun hasMatchingDelivery(acknowledgement: OlmDeliveryAcknowledgement): Boolean =
         store.hasMatchingDelivery(acknowledgement)
+
+    /** Exact outbox identity used to bind first-use session state to its ACK relay. */
+    fun findMatchingDelivery(acknowledgement: OlmDeliveryAcknowledgement): QueuedOlmDeviceDelivery? =
+        store.findMatchingDelivery(acknowledgement)
 
     /** Remove an exactly matched row after its remote acknowledgement has been deleted. */
     fun removeAcknowledgedDelivery(acknowledgement: OlmDeliveryAcknowledgement): Boolean =

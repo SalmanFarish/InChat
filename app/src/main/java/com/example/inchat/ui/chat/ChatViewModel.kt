@@ -2361,6 +2361,7 @@ class ChatViewModel : ViewModel() {
                 val appContext = InChatApplication.instance
                 var resolvedSenderDeviceId: String? = null
                 var recoveryWorkScheduled = false
+                var foregroundCommitDeferred = false
                 try {
                     resolvedSenderDeviceId = withContext(Dispatchers.IO) {
                         val identity = DeviceIdentityRepository(appContext)
@@ -2403,57 +2404,80 @@ class ChatViewModel : ViewModel() {
                                         schedulingError,
                                     )
                                 }
-                                OlmDirectMessageSendCoordinatorFactory(
-                                    context = appContext,
-                                    database = localChatDatabase,
-                                    auth = FirebaseAuth.getInstance(),
-                                ).create(scheduleCommittedDelivery = false).sendTextMessage(
-                                    senderUserId = currentUserId,
-                                    recipientUserId = otherUserId,
-                                    conversationId = chatId,
-                                    messageId = messageId,
-                                    sentAtMillis = sentAtMillis,
-                                    text = encryptedContent,
-                                )
 
-                                check(FirebaseAuth.getInstance().currentUser?.uid == currentUserId) {
-                                    "Authenticated account changed during foreground encrypted send"
-                                }
-                                check(
-                                    DeviceIdentityRepository(appContext).existingDeviceIdForDelivery() ==
-                                        activeSenderDeviceId
-                                ) {
-                                    "The active encrypted sender device changed during foreground send"
-                                }
-                                check(
-                                    encryptedDirectPendingMessageRepository.deletePendingOutgoingIntent(
+                                if (!encryptedDirectPendingMessageRepository.isOldestPendingOutgoingIntent(
                                         ownerUserId = currentUserId,
                                         conversationId = chatId,
                                         messageId = messageId,
-                                    ) == 1
+                                    )
                                 ) {
-                                    "The encrypted pending message could not be retired after its outbox commit"
+                                    // Keep this message encrypted and local. The worker
+                                    // drains the older account-scoped intent first.
+                                    foregroundCommitDeferred = true
+                                    Log.i(
+                                        "ChatViewModel",
+                                        "Deferring foreground Olm commit behind an older pending message: $messageId",
+                                    )
+                                } else {
+                                    OlmDirectMessageSendCoordinatorFactory(
+                                        context = appContext,
+                                        database = localChatDatabase,
+                                        auth = FirebaseAuth.getInstance(),
+                                    ).create(scheduleCommittedDelivery = false).sendTextMessage(
+                                        senderUserId = currentUserId,
+                                        recipientUserId = otherUserId,
+                                        conversationId = chatId,
+                                        messageId = messageId,
+                                        sentAtMillis = sentAtMillis,
+                                        text = encryptedContent,
+                                    )
+
+                                    check(FirebaseAuth.getInstance().currentUser?.uid == currentUserId) {
+                                        "Authenticated account changed during foreground encrypted send"
+                                    }
+                                    check(
+                                        DeviceIdentityRepository(appContext).existingDeviceIdForDelivery() ==
+                                            activeSenderDeviceId
+                                    ) {
+                                        "The active encrypted sender device changed during foreground send"
+                                    }
+                                    check(
+                                        encryptedDirectPendingMessageRepository.deletePendingOutgoingIntent(
+                                            ownerUserId = currentUserId,
+                                            conversationId = chatId,
+                                            messageId = messageId,
+                                        ) == 1
+                                    ) {
+                                        "The encrypted pending message could not be retired after its outbox commit"
+                                    }
                                 }
                             }
                         }
                     }
 
-                    // Use the same durable sender runner and Room lease mechanism,
-                    // but claim only this message. The normal worker remains the sole
-                    // ACK reconciler and handles all unrelated/group outbox rows.
-                    val dispatchResult = withContext(Dispatchers.IO) {
-                        EncryptedOlmForegroundDeliveryDispatcher.dispatch(
-                            context = appContext,
-                            ownerUserId = currentUserId,
-                            senderDeviceId = activeSenderDeviceId,
-                            messageId = messageId,
+                    if (foregroundCommitDeferred) {
+                        Log.i(
+                            "ChatViewModel",
+                            "Foreground delivery is waiting for ordered pending-message recovery: $messageId",
+                        )
+                    } else {
+                        // Use the same durable sender runner and Room lease mechanism,
+                        // but claim only this message. The normal worker remains the sole
+                        // ACK reconciler and handles all unrelated/group outbox rows.
+                        val dispatchResult = withContext(Dispatchers.IO) {
+                            EncryptedOlmForegroundDeliveryDispatcher.dispatch(
+                                context = appContext,
+                                ownerUserId = currentUserId,
+                                senderDeviceId = activeSenderDeviceId,
+                                messageId = messageId,
+                            )
+                        }
+                        Log.i(
+                            "ChatViewModel",
+                            "Foreground encrypted delivery completed: message=$messageId, " +
+                                "uploaded=${dispatchResult.uploaded}, retryRequired=${dispatchResult.retryRequired}",
                         )
                     }
-                    Log.i(
-                        "ChatViewModel",
-                        "Foreground encrypted delivery completed: message=$messageId, " +
-                            "uploaded=${dispatchResult.uploaded}, retryRequired=${dispatchResult.retryRequired}",
-                    )
 
                     // Retry scheduling after the foreground pass if the initial
                     // durable recovery trigger could not be persisted.

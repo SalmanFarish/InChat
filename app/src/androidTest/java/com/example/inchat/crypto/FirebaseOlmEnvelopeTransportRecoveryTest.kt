@@ -86,6 +86,36 @@ class FirebaseOlmEnvelopeTransportRecoveryTest {
     }
 
     @Test
+    fun inboxPreservesRelayOrderWhenDeliveryIdsSortInTheOppositeOrder() = runBlocking {
+        val store = FakeRelayStore()
+        val first = inboxItem().copy(
+            deliveryId = "f".repeat(64),
+            messageId = "first-in-mailbox",
+            senderSequence = 1L,
+        )
+        val second = inboxItem().copy(
+            deliveryId = "0".repeat(64),
+            messageId = "second-in-mailbox",
+            senderSequence = 2L,
+        )
+        val legacy = inboxItem().copy(
+            deliveryId = "8".repeat(64),
+            messageId = "legacy-before-sequenced",
+        )
+        store.seedInbox(first)
+        store.seedInbox(second)
+        store.seedInbox(legacy)
+
+        val received = transport(store, user = { "bob" })
+            .readMyDeviceInbox("recipient-device")
+
+        assertEquals(
+            listOf("legacy-before-sequenced", "first-in-mailbox", "second-in-mailbox"),
+            received.map { it.messageId },
+        )
+    }
+
+    @Test
     fun directUploadCarriesTheAuthenticatedPeerAndConversationScope() = runBlocking {
         val store = FakeRelayStore()
         val delivery = queuedDelivery()
@@ -97,6 +127,7 @@ class FirebaseOlmEnvelopeTransportRecoveryTest {
         assertEquals("direct", fields["conversationType"])
         assertEquals(OlmAuthenticatedMessagePayloadCodec.directConversationId("alice", "bob"), fields["conversationId"])
         assertEquals("bob", fields["conversationPeerUserId"])
+        assertEquals(1L, fields["senderSequence"])
         assertTrue(!fields.containsKey("groupId"))
         assertTrue(!fields.containsKey("membershipEpoch"))
 
@@ -394,6 +425,7 @@ class FirebaseOlmEnvelopeTransportRecoveryTest {
             envelope = envelope,
             conversationId = OlmAuthenticatedMessagePayloadCodec.directConversationId("alice", "bob"),
             conversationPeerUserId = "bob",
+            senderSequence = 1L,
             status = OlmDeliveryStatus.IN_FLIGHT,
             attemptCount = 1,
             leaseUntilMillis = 10_000L,
@@ -411,6 +443,7 @@ class FirebaseOlmEnvelopeTransportRecoveryTest {
             conversationId = OlmAuthenticatedMessagePayloadCodec.directConversationId("alice", "bob"),
             conversationType = "direct",
             conversationPeerUserId = "bob",
+            senderSequence = 1L,
         )
     }
 
@@ -542,6 +575,7 @@ class FirebaseOlmEnvelopeTransportRecoveryTest {
                     "senderUid" to item.senderUid,
                     "senderDeviceId" to item.senderDeviceId,
                     "messageId" to item.messageId,
+                    "senderSequence" to item.senderSequence,
                     "envelope" to item.envelope,
                     "conversationType" to item.conversationType,
                     "conversationId" to item.conversationId,

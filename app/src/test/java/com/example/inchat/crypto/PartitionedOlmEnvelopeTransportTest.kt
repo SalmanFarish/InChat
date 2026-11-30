@@ -56,7 +56,7 @@ class PartitionedOlmEnvelopeTransportTest {
 
         val items = transport.readMyDeviceInbox("recipient-device")
         assertEquals(
-            listOf("legacy-direct", "legacy-group", "migrated-group"),
+            listOf("migrated-group", "legacy-group", "legacy-direct"),
             items.map { it.deliveryId },
         )
         val migrated = items.single { it.deliveryId == "migrated-group" }
@@ -73,6 +73,67 @@ class PartitionedOlmEnvelopeTransportTest {
         assertEquals(listOf("group-ack"), cloudflare.ackDeletes)
         assertTrue(firebase.acknowledgementsCreated.isEmpty())
         assertTrue(firebase.inboxDeletes.isEmpty())
+    }
+
+    @Test
+    fun inboxMergeSortsOneSenderRatchetAcrossBothRelaysBySequence() = runBlocking {
+        val firebase = RecordingRelay(
+            inbox = listOf(
+                directInbox("f".repeat(64)).copy(senderSequence = 2L),
+                directInbox("1".repeat(64)).copy(senderSequence = 4L),
+            ),
+        )
+        val cloudflare = RecordingRelay(
+            inbox = listOf(
+                directInbox("e".repeat(64)).copy(senderSequence = 1L),
+                directInbox("0".repeat(64)).copy(senderSequence = 3L),
+            ),
+        )
+        val transport = PartitionedOlmEnvelopeTransport(
+            firebase = firebase,
+            cloudflare = cloudflare,
+            cloudflareDirectEnabled = true,
+        )
+
+        val items = transport.readMyDeviceInbox("recipient-device")
+
+        assertEquals(
+            listOf("e".repeat(64), "f".repeat(64), "0".repeat(64), "1".repeat(64)),
+            items.map { it.deliveryId },
+        )
+        assertEquals(
+            listOf(
+                OlmRelayOrigin.CLOUDFLARE,
+                OlmRelayOrigin.FIREBASE,
+                OlmRelayOrigin.CLOUDFLARE,
+                OlmRelayOrigin.FIREBASE,
+            ),
+            items.map { it.relayOrigin },
+        )
+    }
+
+    @Test
+    fun legacyMailboxRowsDrainBeforeSequencedRowsDuringRelayMigration() = runBlocking {
+        val firebase = RecordingRelay(
+            inbox = listOf(
+                directInbox("new-3").copy(senderSequence = 3L),
+                directInbox("legacy").copy(senderSequence = 0L),
+            ),
+        )
+        val cloudflare = RecordingRelay(
+            inbox = listOf(
+                directInbox("new-1").copy(senderSequence = 1L),
+                directInbox("new-2").copy(senderSequence = 2L),
+            ),
+        )
+        val transport = PartitionedOlmEnvelopeTransport(firebase, cloudflare, cloudflareDirectEnabled = true)
+
+        val items = transport.readMyDeviceInbox("recipient-device")
+
+        assertEquals(
+            listOf("legacy", "new-1", "new-2", "new-3"),
+            items.map { it.deliveryId },
+        )
     }
 
     @Test
@@ -113,9 +174,9 @@ class PartitionedOlmEnvelopeTransportTest {
 
         val items = transport.readMyDeviceInbox("recipient-device")
 
-        assertEquals(listOf("legacy-direct", "legacy-group", "new-direct"), items.map { it.deliveryId })
+        assertEquals(listOf("new-direct", "legacy-direct", "legacy-group"), items.map { it.deliveryId })
         assertEquals(
-            listOf(OlmRelayOrigin.FIREBASE, OlmRelayOrigin.FIREBASE, OlmRelayOrigin.CLOUDFLARE),
+            listOf(OlmRelayOrigin.CLOUDFLARE, OlmRelayOrigin.FIREBASE, OlmRelayOrigin.FIREBASE),
             items.map { it.relayOrigin },
         )
 

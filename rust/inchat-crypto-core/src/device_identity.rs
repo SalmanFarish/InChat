@@ -129,6 +129,9 @@ struct DeviceCryptoState {
     /// Verified remote Curve25519 identity for each established Olm session.
     /// This is public metadata, persisted inside the Keystore-encrypted device state.
     session_remote_identity_keys: std::collections::BTreeMap<String, String>,
+    /// Direct outbound sessions become reusable only after the initial prekey
+    /// delivery is durably acknowledged, and only on the relay that accepted it.
+    session_relay_routes: std::collections::BTreeMap<String, String>,
     pending_decryptions: std::collections::BTreeMap<String, PendingDecryption>,
     /// Advanced inbound Megolm ratchets with durable plaintext awaiting Room commit.
     pending_group_decryptions: std::collections::BTreeMap<String, PendingGroupDecryption>,
@@ -156,6 +159,10 @@ fn valid_user_id(user_id: &str) -> bool {
         && user_id.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_'
         })
+}
+
+fn valid_olm_relay_route(route: &str) -> bool {
+    matches!(route, "firebase" | "cloudflare")
 }
 
 fn inbound_group_session_key(
@@ -777,6 +784,19 @@ fn encode_device_crypto_state(
             .map_err(|_| "Saved Olm peer identity key is invalid")?;
         session_remote_identity_keys.insert(session_id.clone(), json!(parsed.to_base64()));
     }
+    if state.session_relay_routes.len() > state.sessions.len() {
+        return Err("Saved Olm relay-route map contains too many entries");
+    }
+    let mut session_relay_routes = serde_json::Map::new();
+    for (session_id, relay_route) in &state.session_relay_routes {
+        if !state.sessions.contains_key(session_id)
+            || !state.session_remote_identity_keys.contains_key(session_id)
+            || !valid_olm_relay_route(relay_route)
+        {
+            return Err("Saved Olm relay route references an invalid session or relay");
+        }
+        session_relay_routes.insert(session_id.clone(), json!(relay_route));
+    }
     let mut pending_decryptions = serde_json::Map::new();
     for (receipt_id, pending) in &state.pending_decryptions {
         pending_decryptions.insert(
@@ -990,6 +1010,7 @@ fn encode_device_crypto_state(
         "account": account,
         "sessions": sessions,
         "sessionRemoteIdentityKeys": session_remote_identity_keys,
+        "sessionRelayRoutes": session_relay_routes,
         "pendingDecryptions": pending_decryptions,
         "pendingGroupDecryptions": pending_group_decryptions,
         "pendingOutboundGroupMessages": pending_outbound_group_messages,
@@ -1051,6 +1072,7 @@ fn decode_device_crypto_state(
                 account: Account::from(pickle),
                 sessions: std::collections::BTreeMap::new(),
                 session_remote_identity_keys: std::collections::BTreeMap::new(),
+                session_relay_routes: std::collections::BTreeMap::new(),
                 pending_decryptions: std::collections::BTreeMap::new(),
                 pending_group_decryptions: std::collections::BTreeMap::new(),
                 pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -1109,6 +1131,31 @@ fn decode_device_crypto_state(
             }
         } else if envelope.get("sessionRemoteIdentityKeys").is_some() {
             return Err("Saved Olm peer-identity map has an invalid format");
+        }
+        let mut session_relay_routes = std::collections::BTreeMap::new();
+        if let Some(route_values) = envelope
+            .get("sessionRelayRoutes")
+            .and_then(Value::as_object)
+        {
+            if route_values.len() > sessions.len() {
+                return Err("Saved Olm relay-route map contains too many entries");
+            }
+            for (session_id, value) in route_values {
+                if !sessions.contains_key(session_id)
+                    || !session_remote_identity_keys.contains_key(session_id)
+                {
+                    return Err("Saved Olm relay route references a missing session identity");
+                }
+                let route = value
+                    .as_str()
+                    .ok_or("Saved Olm relay route is not a string")?;
+                if !valid_olm_relay_route(route) {
+                    return Err("Saved Olm relay route is invalid");
+                }
+                session_relay_routes.insert(session_id.clone(), route.to_owned());
+            }
+        } else if envelope.get("sessionRelayRoutes").is_some() {
+            return Err("Saved Olm relay-route map has an invalid format");
         }
         let mut pending_decryptions = std::collections::BTreeMap::new();
         if let Some(pending_values) = envelope
@@ -1536,6 +1583,7 @@ fn decode_device_crypto_state(
             account: Account::from(account_pickle),
             sessions,
             session_remote_identity_keys,
+            session_relay_routes,
             pending_decryptions,
             pending_group_decryptions,
             pending_outbound_group_messages,
@@ -1569,6 +1617,7 @@ fn encode_device_account_state(
             account: restored,
             sessions: std::collections::BTreeMap::new(),
                 session_remote_identity_keys: std::collections::BTreeMap::new(),
+                session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions: std::collections::BTreeMap::new(),
                 pending_group_decryptions: std::collections::BTreeMap::new(),
                 pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -1845,6 +1894,7 @@ fn ensure_device_identity<'local>(
                 account: Account::new(),
                 sessions: std::collections::BTreeMap::new(),
                 session_remote_identity_keys: std::collections::BTreeMap::new(),
+                session_relay_routes: std::collections::BTreeMap::new(),
                 pending_decryptions: std::collections::BTreeMap::new(),
                 pending_group_decryptions: std::collections::BTreeMap::new(),
                 pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -2014,6 +2064,57 @@ fn find_established_outbound_olm_session(
         .max()
 }
 
+/// Mark the exact outbound Olm session reusable after the recipient's durable
+/// inbox acknowledgement. The session is bound to both the signed peer identity
+/// and the relay whose FIFO mailbox accepted the initial prekey envelope.
+fn confirm_outbound_olm_session_relay(
+    state: &mut DeviceCryptoState,
+    session_id: &str,
+    remote_identity_key: &str,
+    relay_route: &str,
+) -> Result<(), &'static str> {
+    if session_id.is_empty() || session_id.len() > 128 {
+        return Err("Outbound Olm session ID has an invalid format");
+    }
+    if !valid_olm_relay_route(relay_route) {
+        return Err("Outbound Olm relay route is invalid");
+    }
+    let parsed_identity = Curve25519PublicKey::from_base64(remote_identity_key)
+        .map_err(|_| "Remote Olm identity key is invalid")?;
+    let canonical_identity = parsed_identity.to_base64();
+    if !state.sessions.contains_key(session_id) {
+        return Err("Outbound Olm session was not found");
+    }
+    if state.session_remote_identity_keys.get(session_id) != Some(&canonical_identity) {
+        return Err("Outbound Olm session does not match the acknowledged peer identity");
+    }
+    state.session_relay_routes.insert(session_id.to_owned(), relay_route.to_owned());
+    Ok(())
+}
+
+/// Find a session whose initial prekey delivery was durably acknowledged
+/// through this same relay. The peer may not have replied yet; Vodozemac
+/// continues wrapping outgoing ratchet messages as pre-key messages until then.
+fn find_relay_confirmed_outbound_olm_session(
+    state: &DeviceCryptoState,
+    remote_identity_key: &str,
+    relay_route: &str,
+) -> Option<String> {
+    if !valid_olm_relay_route(relay_route) {
+        return None;
+    }
+    state.session_relay_routes.iter()
+        .filter(|(session_id, route)| {
+            route.as_str() == relay_route
+                && state.session_remote_identity_keys
+                    .get(*session_id)
+                    .is_some_and(|identity| identity == remote_identity_key)
+                && state.sessions.contains_key(*session_id)
+        })
+        .map(|(session_id, _)| session_id.clone())
+        .max()
+}
+
 fn read_established_outbound_olm_session<'local>(
     env: &mut JNIEnv<'local>,
     store: &JObject<'local>,
@@ -2025,6 +2126,47 @@ fn read_established_outbound_olm_session<'local>(
     let canonical_identity_key = remote_identity.to_base64();
     let state = load_device_crypto_state(env, store, device_id)?;
     Ok(find_established_outbound_olm_session(&state, &canonical_identity_key))
+}
+
+fn read_relay_confirmed_outbound_olm_session<'local>(
+    env: &mut JNIEnv<'local>,
+    store: &JObject<'local>,
+    device_id: &str,
+    remote_identity_key: &str,
+    relay_route: &str,
+) -> Result<Option<String>, &'static str> {
+    let remote_identity = Curve25519PublicKey::from_base64(remote_identity_key)
+        .map_err(|_| "Remote Olm identity key is invalid")?;
+    let canonical_identity_key = remote_identity.to_base64();
+    if !valid_olm_relay_route(relay_route) {
+        return Err("Outbound Olm relay route is invalid");
+    }
+    let state = load_device_crypto_state(env, store, device_id)?;
+    Ok(find_relay_confirmed_outbound_olm_session(
+        &state,
+        &canonical_identity_key,
+        relay_route,
+    ))
+}
+
+fn confirm_outbound_olm_session_relay_in_store<'local>(
+    env: &mut JNIEnv<'local>,
+    store: &JObject<'local>,
+    device_id: &str,
+    session_id: &str,
+    remote_identity_key: &str,
+    relay_route: &str,
+) -> Result<(), &'static str> {
+    let mut state = load_device_crypto_state(env, store, device_id)?;
+    confirm_outbound_olm_session_relay(
+        &mut state,
+        session_id,
+        remote_identity_key,
+        relay_route,
+    )?;
+    let blob = encode_device_crypto_state(device_id, &state)?;
+    write_device_state(env, store, blob)?;
+    Ok(())
 }
 
 fn encrypt_olm_message<'local>(
@@ -2126,6 +2268,77 @@ fn pending_decryption_result(
     .map_err(|_| "Could not encode recovered Olm plaintext")
 }
 
+/// Decrypt a pre-key message either by creating the first inbound session or
+/// by advancing the exact existing session from an earlier pre-key message.
+/// Repeated pre-key messages must carry the same full session keys and pinned
+/// sender identity; the one-time key is consumed only when the session is new.
+fn decrypt_or_establish_inbound_prekey_message(
+    state: &mut DeviceCryptoState,
+    remote_identity_key: &str,
+    message: &OlmMessage,
+) -> Result<(String, String), &'static str> {
+    let pre_key = match message {
+        OlmMessage::PreKey(pre_key) => pre_key,
+        OlmMessage::Normal(_) => return Err("Initial Olm message must be a pre-key message"),
+    };
+    let remote_identity = Curve25519PublicKey::from_base64(remote_identity_key)
+        .map_err(|_| "Remote Olm identity key is invalid")?;
+    let canonical_identity_key = remote_identity.to_base64();
+    if pre_key.identity_key().to_base64() != canonical_identity_key {
+        return Err("Pre-key message identity does not match the verified remote device");
+    }
+
+    let session_id = pre_key.session_id();
+    let plaintext_bytes = if state.sessions.contains_key(&session_id) {
+        if state.session_remote_identity_keys.get(&session_id) != Some(&canonical_identity_key) {
+            return Err("Existing Olm session is not bound to the verified remote identity");
+        }
+        let existing_session = state.sessions.get(&session_id)
+            .ok_or("Existing Olm session disappeared")?;
+        if existing_session.session_keys() != pre_key.session_keys() {
+            return Err("Repeated pre-key message does not match the existing Olm session keys");
+        }
+        state.sessions.get_mut(&session_id)
+            .ok_or("Existing Olm session disappeared")?
+            .decrypt(message)
+            .map_err(|_| "Could not decrypt repeated Olm pre-key message")?
+    } else {
+        if state.session_remote_identity_keys.contains_key(&session_id) {
+            return Err("Saved Olm session identity exists without its session");
+        }
+        let inbound = state.account
+            .create_inbound_session(
+                vodozemac::olm::SessionConfig::version_1(),
+                remote_identity,
+                pre_key,
+            )
+            .map_err(|_| "Could not establish inbound Olm session")?;
+        if inbound.session.session_id() != session_id {
+            return Err("Created inbound Olm session does not match its pre-key message");
+        }
+        state.sessions.insert(session_id.clone(), inbound.session);
+        state.session_remote_identity_keys.insert(
+            session_id.clone(),
+            canonical_identity_key,
+        );
+        inbound.plaintext
+    };
+
+    let mut plaintext = match String::from_utf8(plaintext_bytes) {
+        Ok(plaintext) => plaintext,
+        Err(error) => {
+            let mut invalid_bytes = error.into_bytes();
+            invalid_bytes.zeroize();
+            return Err("Decrypted Olm message is not valid UTF-8");
+        }
+    };
+    if plaintext.len() > MAX_OLM_PLAINTEXT_BYTES {
+        plaintext.zeroize();
+        return Err("Decrypted Olm plaintext exceeds the message size limit");
+    }
+    Ok((session_id, plaintext))
+}
+
 fn prepare_inbound_prekey_decryption<'local>(
     env: &mut JNIEnv<'local>,
     store: &JObject<'local>,
@@ -2148,36 +2361,12 @@ fn prepare_inbound_prekey_decryption<'local>(
         return Err("Too many pending Olm decryptions; finalize committed receipts first");
     }
 
-    let remote_identity = Curve25519PublicKey::from_base64(remote_identity_key)
-        .map_err(|_| "Remote Olm identity key is invalid")?;
     let message = OlmMessage::from_parts(wire[0] as usize, &wire[1..])
         .map_err(|_| "Encrypted Olm message has an invalid type or encoding")?;
-    let pre_key = match message {
-        OlmMessage::PreKey(message) => message,
-        OlmMessage::Normal(_) => return Err("Initial Olm message must be a pre-key message"),
-    };
-    // OTK consumption, new session, receive ratchet, and staged plaintext are
-    // committed in one Keystore-encrypted AtomicFile write.
-    let inbound = state
-        .account
-        .create_inbound_session(
-            vodozemac::olm::SessionConfig::version_1(),
-            remote_identity,
-            &pre_key,
-        )
-        .map_err(|_| "Could not establish inbound Olm session")?;
-    let mut plaintext = String::from_utf8(inbound.plaintext)
-        .map_err(|_| "Decrypted Olm message is not valid UTF-8")?;
-    if plaintext.len() > MAX_OLM_PLAINTEXT_BYTES {
-        plaintext.zeroize();
-        return Err("Decrypted Olm plaintext exceeds the message size limit");
-    }
-    let session_id = inbound.session.session_id();
-    if state.sessions.contains_key(&session_id) {
-        plaintext.zeroize();
-        return Err("Inbound Olm session already exists");
-    }
-    state.sessions.insert(session_id.clone(), inbound.session);
+    // The first pre-key consumes the OTK and creates the session. Later
+    // pre-keys on that exact session advance its existing receive ratchet.
+    let (session_id, mut plaintext) =
+        decrypt_or_establish_inbound_prekey_message(&mut state, remote_identity_key, &message)?;
     state.pending_decryptions.insert(
         receipt_id.to_owned(),
         PendingDecryption {
@@ -2343,6 +2532,93 @@ pub extern "system" fn Java_com_example_inchat_crypto_NativeCryptoBridge_nativeF
             &store,
             &device_id,
             &remote_identity_key,
+        )
+    })) {
+        Ok(Ok(Some(session_id))) => env
+            .new_string(session_id)
+            .map(|value| value.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Ok(Ok(None)) => env
+            .new_string("")
+            .map(|value| value.into_raw())
+            .unwrap_or(std::ptr::null_mut()),
+        Ok(Err(_)) | Err(_) => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_example_inchat_crypto_NativeCryptoBridge_nativeConfirmOutboundOlmSessionRelay<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    store: JObject<'local>,
+    device_id: JString<'local>,
+    session_id: JString<'local>,
+    remote_identity_key: JString<'local>,
+    relay_route: JString<'local>,
+) -> jboolean {
+    let device_id: String = match env.get_string(&device_id) {
+        Ok(value) => value.into(),
+        Err(_) => return 0,
+    };
+    let session_id: String = match env.get_string(&session_id) {
+        Ok(value) => value.into(),
+        Err(_) => return 0,
+    };
+    let remote_identity_key: String = match env.get_string(&remote_identity_key) {
+        Ok(value) => value.into(),
+        Err(_) => return 0,
+    };
+    let relay_route: String = match env.get_string(&relay_route) {
+        Ok(value) => value.into(),
+        Err(_) => return 0,
+    };
+    match catch_unwind(AssertUnwindSafe(|| {
+        confirm_outbound_olm_session_relay_in_store(
+            &mut env,
+            &store,
+            &device_id,
+            &session_id,
+            &remote_identity_key,
+            &relay_route,
+        )
+    })) {
+        Ok(Ok(())) => 1,
+        _ => 0,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_example_inchat_crypto_NativeCryptoBridge_nativeFindRelayConfirmedOutboundOlmSession<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _this: JObject<'local>,
+    store: JObject<'local>,
+    device_id: JString<'local>,
+    remote_identity_key: JString<'local>,
+    relay_route: JString<'local>,
+) -> jstring {
+    let device_id: String = match env.get_string(&device_id) {
+        Ok(value) => value.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let remote_identity_key: String = match env.get_string(&remote_identity_key) {
+        Ok(value) => value.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let relay_route: String = match env.get_string(&relay_route) {
+        Ok(value) => value.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    match catch_unwind(AssertUnwindSafe(|| {
+        read_relay_confirmed_outbound_olm_session(
+            &mut env,
+            &store,
+            &device_id,
+            &remote_identity_key,
+            &relay_route,
         )
     })) {
         Ok(Ok(Some(session_id))) => env
@@ -3246,6 +3522,7 @@ mod tests {
             account: Account::new(),
             sessions: std::collections::BTreeMap::new(),
                 session_remote_identity_keys: std::collections::BTreeMap::new(),
+                session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions: std::collections::BTreeMap::new(),
             pending_group_decryptions: std::collections::BTreeMap::new(),
             pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -3352,6 +3629,7 @@ mod tests {
             account: Account::new(),
             sessions: std::collections::BTreeMap::new(),
                 session_remote_identity_keys: std::collections::BTreeMap::new(),
+                session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions: std::collections::BTreeMap::new(),
                 pending_group_decryptions: std::collections::BTreeMap::new(),
                 pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -3464,6 +3742,7 @@ mod tests {
             account,
             sessions: std::collections::BTreeMap::new(),
                 session_remote_identity_keys: std::collections::BTreeMap::new(),
+                session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions,
             pending_group_decryptions: std::collections::BTreeMap::new(),
             pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -3548,6 +3827,7 @@ mod tests {
             account: alice,
             sessions,
             session_remote_identity_keys,
+            session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions: std::collections::BTreeMap::new(),
                 pending_group_decryptions: std::collections::BTreeMap::new(),
                 pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -3594,6 +3874,206 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_prekey_messages_reuse_one_inbound_session_before_peer_reply() {
+        let mut receiver = Account::new();
+        receiver.generate_one_time_keys(1);
+        let receiver_one_time_key = *receiver.one_time_keys().values().next()
+            .expect("receiver one-time prekey exists");
+        receiver.mark_keys_as_published();
+
+        let sender = Account::new();
+        let sender_identity_key = sender.curve25519_key().to_base64();
+        let mut outbound = sender.create_outbound_session(
+            SessionConfig::version_1(),
+            receiver.curve25519_key(),
+            receiver_one_time_key,
+        ).expect("sender creates an outbound session");
+
+        let mut state = super::DeviceCryptoState {
+            account: receiver,
+            sessions: std::collections::BTreeMap::new(),
+            session_remote_identity_keys: std::collections::BTreeMap::new(),
+            session_relay_routes: std::collections::BTreeMap::new(),
+            pending_decryptions: std::collections::BTreeMap::new(),
+            pending_group_decryptions: std::collections::BTreeMap::new(),
+            pending_outbound_group_messages: std::collections::BTreeMap::new(),
+            outbound_group_sessions: std::collections::BTreeMap::new(),
+            retired_outbound_group_sessions: std::collections::BTreeMap::new(),
+            inbound_group_sessions: std::collections::BTreeMap::new(),
+        };
+
+        let first = outbound.encrypt("first message")
+            .expect("first message encrypts");
+        assert!(matches!(&first, OlmMessage::PreKey(_)));
+        let (session_id, first_plaintext) =
+            super::decrypt_or_establish_inbound_prekey_message(
+                &mut state,
+                &sender_identity_key,
+                &first,
+            ).expect("receiver establishes the inbound session");
+        assert_eq!("first message", first_plaintext);
+
+        // Until a reply is decrypted, Vodozemac still emits pre-key envelopes.
+        // The receiver must advance the existing session instead of consuming
+        // the same one-time key or trying to create a duplicate session.
+        assert!(!outbound.has_received_message());
+        let second = outbound.encrypt("second message")
+            .expect("second message encrypts");
+        assert!(matches!(&second, OlmMessage::PreKey(_)));
+        let (second_session_id, second_plaintext) =
+            super::decrypt_or_establish_inbound_prekey_message(
+                &mut state,
+                &sender_identity_key,
+                &second,
+            ).expect("receiver decrypts the repeated pre-key message");
+
+        assert_eq!(session_id, second_session_id);
+        assert_eq!("second message", second_plaintext);
+        assert_eq!(1, state.sessions.len());
+        assert_eq!(
+            Some(&sender_identity_key),
+            state.session_remote_identity_keys.get(&session_id),
+        );
+    }
+
+    #[test]
+    fn outbound_olm_session_reuse_requires_exact_relay_ack_and_peer_identity() {
+        let alice = Account::new();
+        let alice_identity_key = alice.curve25519_key();
+        let mut bob = Account::new();
+        bob.generate_one_time_keys(1);
+        let bob_identity = bob.curve25519_key();
+        let bob_identity_key = bob_identity.to_base64();
+        let bob_one_time_key = *bob.one_time_keys().values().next().expect("Bob prekey exists");
+        let session = alice
+            .create_outbound_session(
+                SessionConfig::version_1(),
+                bob.curve25519_key(),
+                bob_one_time_key,
+            )
+            .expect("Alice creates an outbound session");
+        let session_id = session.session_id();
+
+        let mut sessions = std::collections::BTreeMap::new();
+        sessions.insert(session_id.clone(), session);
+        let mut peer_identities = std::collections::BTreeMap::new();
+        peer_identities.insert(session_id.clone(), bob_identity_key.clone());
+        let mut state = super::DeviceCryptoState {
+            account: alice,
+            sessions,
+            session_remote_identity_keys: peer_identities,
+            session_relay_routes: std::collections::BTreeMap::new(),
+            pending_decryptions: std::collections::BTreeMap::new(),
+            pending_group_decryptions: std::collections::BTreeMap::new(),
+            pending_outbound_group_messages: std::collections::BTreeMap::new(),
+            outbound_group_sessions: std::collections::BTreeMap::new(),
+            retired_outbound_group_sessions: std::collections::BTreeMap::new(),
+            inbound_group_sessions: std::collections::BTreeMap::new(),
+        };
+
+        assert_eq!(
+            None,
+            super::find_relay_confirmed_outbound_olm_session(
+                &state,
+                &bob_identity_key,
+                "cloudflare",
+            ),
+            "A session is not reusable before the first delivery receipt is acknowledged",
+        );
+        assert!(
+            super::confirm_outbound_olm_session_relay(
+                &mut state,
+                &session_id,
+                "invalid-peer-identity",
+                "cloudflare",
+            ).is_err(),
+            "A delivery acknowledgement must match the session's pinned peer identity",
+        );
+        assert!(
+            super::confirm_outbound_olm_session_relay(
+                &mut state,
+                &session_id,
+                &bob_identity_key,
+                "unknown-relay",
+            ).is_err(),
+            "Only known relay routes may bind a session",
+        );
+
+        super::confirm_outbound_olm_session_relay(
+            &mut state,
+            &session_id,
+            &bob_identity_key,
+            "cloudflare",
+        ).expect("exact durable acknowledgement binds the session to its relay");
+
+        assert_eq!(
+            Some(session_id.clone()),
+            super::find_relay_confirmed_outbound_olm_session(
+                &state,
+                &bob_identity_key,
+                "cloudflare",
+            ),
+            "An exact durable inbox ACK permits same-relay reuse before the peer replies",
+        );
+
+        // The peer must actually decrypt the prekey and send a reply before
+        // the session can switch to normal Double Ratchet messages.
+        let initial = state.sessions.get_mut(&session_id).unwrap()
+            .encrypt("initial message")
+            .expect("initial prekey encrypts");
+        let prekey = match initial {
+            OlmMessage::PreKey(message) => message,
+            OlmMessage::Normal(_) => panic!("first session message must be prekey"),
+        };
+        bob.mark_keys_as_published();
+        let mut inbound = bob.create_inbound_session(
+            SessionConfig::version_1(),
+            alice_identity_key,
+            &prekey,
+        ).expect("Bob decrypts the initial prekey");
+        let reply = inbound.session.encrypt("peer reply")
+            .expect("Bob's reply encrypts");
+        state.sessions.get_mut(&session_id).unwrap()
+            .decrypt(&reply)
+            .expect("Alice receives and decrypts Bob's reply");
+
+        assert_eq!(
+            Some(session_id.clone()),
+            super::find_relay_confirmed_outbound_olm_session(
+                &state,
+                &bob_identity_key,
+                "cloudflare",
+            ),
+        );
+        assert_eq!(
+            None,
+            super::find_relay_confirmed_outbound_olm_session(
+                &state,
+                &bob_identity_key,
+                "firebase",
+            ),
+            "A session must not be moved across independently ordered relays",
+        );
+
+        let encoded = super::encode_device_crypto_state("sender-device", &state)
+            .expect("relay confirmation should persist in encrypted device state");
+        let restored = super::decode_device_crypto_state(encoded, "sender-device")
+            .expect("relay-bound session state should decode");
+        assert_eq!(
+            Some(&"cloudflare".to_owned()),
+            restored.session_relay_routes.get(&session_id),
+        );
+        assert_eq!(
+            Some(session_id),
+            super::find_relay_confirmed_outbound_olm_session(
+                &restored,
+                &bob_identity_key,
+                "cloudflare",
+            ),
+        );
+    }
+
+    #[test]
     fn established_olm_session_lookup_requires_a_peer_reply_and_exact_identity() {
         let alice = Account::new();
         let mut bob = Account::new();
@@ -3614,6 +4094,7 @@ mod tests {
             account: alice,
             sessions,
             session_remote_identity_keys: peer_identities.clone(),
+            session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions: std::collections::BTreeMap::new(),
             pending_group_decryptions: std::collections::BTreeMap::new(),
             pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -3647,6 +4128,7 @@ mod tests {
             account: unestablished.account,
             sessions: established_sessions,
             session_remote_identity_keys: peer_identities,
+            session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions: std::collections::BTreeMap::new(),
             pending_group_decryptions: std::collections::BTreeMap::new(),
             pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -3695,6 +4177,7 @@ mod tests {
             account: Account::new(),
             sessions: std::collections::BTreeMap::new(),
                 session_remote_identity_keys: std::collections::BTreeMap::new(),
+                session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions: std::collections::BTreeMap::new(),
                 pending_group_decryptions: std::collections::BTreeMap::new(),
                 pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -3762,6 +4245,7 @@ mod tests {
             account: Account::new(),
             sessions: std::collections::BTreeMap::new(),
                 session_remote_identity_keys: std::collections::BTreeMap::new(),
+                session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions: std::collections::BTreeMap::new(),
                 pending_group_decryptions: std::collections::BTreeMap::new(),
                 pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -3806,6 +4290,7 @@ mod tests {
             account: Account::new(),
             sessions: std::collections::BTreeMap::new(),
                 session_remote_identity_keys: std::collections::BTreeMap::new(),
+                session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions: std::collections::BTreeMap::new(),
                 pending_group_decryptions: std::collections::BTreeMap::new(),
                 pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -4149,6 +4634,7 @@ mod transfer_tests {
             account: source_account,
             sessions,
             session_remote_identity_keys,
+            session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions: std::collections::BTreeMap::new(),
                 pending_group_decryptions: std::collections::BTreeMap::new(),
                 pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -4233,6 +4719,7 @@ mod transfer_tests {
             account: Account::new(),
             sessions: std::collections::BTreeMap::new(),
                 session_remote_identity_keys: std::collections::BTreeMap::new(),
+                session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions: std::collections::BTreeMap::new(),
                 pending_group_decryptions: std::collections::BTreeMap::new(),
                 pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -4285,6 +4772,7 @@ mod transfer_tests {
             account: Account::new(),
             sessions: std::collections::BTreeMap::new(),
                 session_remote_identity_keys: std::collections::BTreeMap::new(),
+                session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions: std::collections::BTreeMap::new(),
                 pending_group_decryptions: std::collections::BTreeMap::new(),
                 pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -4901,6 +5389,7 @@ mod pending_megolm_receive_tests {
             account: Account::new(),
             sessions: std::collections::BTreeMap::new(),
                 session_remote_identity_keys: std::collections::BTreeMap::new(),
+                session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions: std::collections::BTreeMap::new(),
             pending_group_decryptions: std::collections::BTreeMap::new(),
             pending_outbound_group_messages: std::collections::BTreeMap::new(),
@@ -5132,6 +5621,7 @@ mod pending_outbound_megolm_tests {
             account: Account::new(),
             sessions: std::collections::BTreeMap::new(),
                 session_remote_identity_keys: std::collections::BTreeMap::new(),
+                session_relay_routes: std::collections::BTreeMap::new(),
             pending_decryptions: std::collections::BTreeMap::new(),
             pending_group_decryptions: std::collections::BTreeMap::new(),
             pending_outbound_group_messages: std::collections::BTreeMap::new(),
