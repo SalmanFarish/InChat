@@ -2092,8 +2092,9 @@ fn confirm_outbound_olm_session_relay(
     Ok(())
 }
 
-/// Find only a session whose initial prekey delivery was acknowledged through
-/// this same relay. Unmarked sessions from older app versions deliberately miss.
+/// Find a session whose initial prekey delivery was durably acknowledged
+/// through this same relay. The peer may not have replied yet; Vodozemac
+/// continues wrapping outgoing ratchet messages as pre-key messages until then.
 fn find_relay_confirmed_outbound_olm_session(
     state: &DeviceCryptoState,
     remote_identity_key: &str,
@@ -2108,9 +2109,7 @@ fn find_relay_confirmed_outbound_olm_session(
                 && state.session_remote_identity_keys
                     .get(*session_id)
                     .is_some_and(|identity| identity == remote_identity_key)
-                && state.sessions
-                    .get(*session_id)
-                    .is_some_and(|session| session.has_received_message())
+                && state.sessions.contains_key(*session_id)
         })
         .map(|(session_id, _)| session_id.clone())
         .max()
@@ -2269,6 +2268,77 @@ fn pending_decryption_result(
     .map_err(|_| "Could not encode recovered Olm plaintext")
 }
 
+/// Decrypt a pre-key message either by creating the first inbound session or
+/// by advancing the exact existing session from an earlier pre-key message.
+/// Repeated pre-key messages must carry the same full session keys and pinned
+/// sender identity; the one-time key is consumed only when the session is new.
+fn decrypt_or_establish_inbound_prekey_message(
+    state: &mut DeviceCryptoState,
+    remote_identity_key: &str,
+    message: &OlmMessage,
+) -> Result<(String, String), &'static str> {
+    let pre_key = match message {
+        OlmMessage::PreKey(pre_key) => pre_key,
+        OlmMessage::Normal(_) => return Err("Initial Olm message must be a pre-key message"),
+    };
+    let remote_identity = Curve25519PublicKey::from_base64(remote_identity_key)
+        .map_err(|_| "Remote Olm identity key is invalid")?;
+    let canonical_identity_key = remote_identity.to_base64();
+    if pre_key.identity_key().to_base64() != canonical_identity_key {
+        return Err("Pre-key message identity does not match the verified remote device");
+    }
+
+    let session_id = pre_key.session_id();
+    let plaintext_bytes = if state.sessions.contains_key(&session_id) {
+        if state.session_remote_identity_keys.get(&session_id) != Some(&canonical_identity_key) {
+            return Err("Existing Olm session is not bound to the verified remote identity");
+        }
+        let existing_session = state.sessions.get(&session_id)
+            .ok_or("Existing Olm session disappeared")?;
+        if existing_session.session_keys() != pre_key.session_keys() {
+            return Err("Repeated pre-key message does not match the existing Olm session keys");
+        }
+        state.sessions.get_mut(&session_id)
+            .ok_or("Existing Olm session disappeared")?
+            .decrypt(message)
+            .map_err(|_| "Could not decrypt repeated Olm pre-key message")?
+    } else {
+        if state.session_remote_identity_keys.contains_key(&session_id) {
+            return Err("Saved Olm session identity exists without its session");
+        }
+        let inbound = state.account
+            .create_inbound_session(
+                vodozemac::olm::SessionConfig::version_1(),
+                remote_identity,
+                pre_key,
+            )
+            .map_err(|_| "Could not establish inbound Olm session")?;
+        if inbound.session.session_id() != session_id {
+            return Err("Created inbound Olm session does not match its pre-key message");
+        }
+        state.sessions.insert(session_id.clone(), inbound.session);
+        state.session_remote_identity_keys.insert(
+            session_id.clone(),
+            canonical_identity_key,
+        );
+        inbound.plaintext
+    };
+
+    let mut plaintext = match String::from_utf8(plaintext_bytes) {
+        Ok(plaintext) => plaintext,
+        Err(error) => {
+            let mut invalid_bytes = error.into_bytes();
+            invalid_bytes.zeroize();
+            return Err("Decrypted Olm message is not valid UTF-8");
+        }
+    };
+    if plaintext.len() > MAX_OLM_PLAINTEXT_BYTES {
+        plaintext.zeroize();
+        return Err("Decrypted Olm plaintext exceeds the message size limit");
+    }
+    Ok((session_id, plaintext))
+}
+
 fn prepare_inbound_prekey_decryption<'local>(
     env: &mut JNIEnv<'local>,
     store: &JObject<'local>,
@@ -2291,36 +2361,12 @@ fn prepare_inbound_prekey_decryption<'local>(
         return Err("Too many pending Olm decryptions; finalize committed receipts first");
     }
 
-    let remote_identity = Curve25519PublicKey::from_base64(remote_identity_key)
-        .map_err(|_| "Remote Olm identity key is invalid")?;
     let message = OlmMessage::from_parts(wire[0] as usize, &wire[1..])
         .map_err(|_| "Encrypted Olm message has an invalid type or encoding")?;
-    let pre_key = match message {
-        OlmMessage::PreKey(message) => message,
-        OlmMessage::Normal(_) => return Err("Initial Olm message must be a pre-key message"),
-    };
-    // OTK consumption, new session, receive ratchet, and staged plaintext are
-    // committed in one Keystore-encrypted AtomicFile write.
-    let inbound = state
-        .account
-        .create_inbound_session(
-            vodozemac::olm::SessionConfig::version_1(),
-            remote_identity,
-            &pre_key,
-        )
-        .map_err(|_| "Could not establish inbound Olm session")?;
-    let mut plaintext = String::from_utf8(inbound.plaintext)
-        .map_err(|_| "Decrypted Olm message is not valid UTF-8")?;
-    if plaintext.len() > MAX_OLM_PLAINTEXT_BYTES {
-        plaintext.zeroize();
-        return Err("Decrypted Olm plaintext exceeds the message size limit");
-    }
-    let session_id = inbound.session.session_id();
-    if state.sessions.contains_key(&session_id) {
-        plaintext.zeroize();
-        return Err("Inbound Olm session already exists");
-    }
-    state.sessions.insert(session_id.clone(), inbound.session);
+    // The first pre-key consumes the OTK and creates the session. Later
+    // pre-keys on that exact session advance its existing receive ratchet.
+    let (session_id, mut plaintext) =
+        decrypt_or_establish_inbound_prekey_message(&mut state, remote_identity_key, &message)?;
     state.pending_decryptions.insert(
         receipt_id.to_owned(),
         PendingDecryption {
@@ -3828,6 +3874,69 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_prekey_messages_reuse_one_inbound_session_before_peer_reply() {
+        let mut receiver = Account::new();
+        receiver.generate_one_time_keys(1);
+        let receiver_one_time_key = *receiver.one_time_keys().values().next()
+            .expect("receiver one-time prekey exists");
+        receiver.mark_keys_as_published();
+
+        let sender = Account::new();
+        let sender_identity_key = sender.curve25519_key().to_base64();
+        let mut outbound = sender.create_outbound_session(
+            SessionConfig::version_1(),
+            receiver.curve25519_key(),
+            receiver_one_time_key,
+        ).expect("sender creates an outbound session");
+
+        let mut state = super::DeviceCryptoState {
+            account: receiver,
+            sessions: std::collections::BTreeMap::new(),
+            session_remote_identity_keys: std::collections::BTreeMap::new(),
+            session_relay_routes: std::collections::BTreeMap::new(),
+            pending_decryptions: std::collections::BTreeMap::new(),
+            pending_group_decryptions: std::collections::BTreeMap::new(),
+            pending_outbound_group_messages: std::collections::BTreeMap::new(),
+            outbound_group_sessions: std::collections::BTreeMap::new(),
+            retired_outbound_group_sessions: std::collections::BTreeMap::new(),
+            inbound_group_sessions: std::collections::BTreeMap::new(),
+        };
+
+        let first = outbound.encrypt("first message")
+            .expect("first message encrypts");
+        assert!(matches!(&first, OlmMessage::PreKey(_)));
+        let (session_id, first_plaintext) =
+            super::decrypt_or_establish_inbound_prekey_message(
+                &mut state,
+                &sender_identity_key,
+                &first,
+            ).expect("receiver establishes the inbound session");
+        assert_eq!("first message", first_plaintext);
+
+        // Until a reply is decrypted, Vodozemac still emits pre-key envelopes.
+        // The receiver must advance the existing session instead of consuming
+        // the same one-time key or trying to create a duplicate session.
+        assert!(!outbound.has_received_message());
+        let second = outbound.encrypt("second message")
+            .expect("second message encrypts");
+        assert!(matches!(&second, OlmMessage::PreKey(_)));
+        let (second_session_id, second_plaintext) =
+            super::decrypt_or_establish_inbound_prekey_message(
+                &mut state,
+                &sender_identity_key,
+                &second,
+            ).expect("receiver decrypts the repeated pre-key message");
+
+        assert_eq!(session_id, second_session_id);
+        assert_eq!("second message", second_plaintext);
+        assert_eq!(1, state.sessions.len());
+        assert_eq!(
+            Some(&sender_identity_key),
+            state.session_remote_identity_keys.get(&session_id),
+        );
+    }
+
+    #[test]
     fn outbound_olm_session_reuse_requires_exact_relay_ack_and_peer_identity() {
         let alice = Account::new();
         let alice_identity_key = alice.curve25519_key();
@@ -3898,13 +4007,13 @@ mod tests {
         ).expect("exact durable acknowledgement binds the session to its relay");
 
         assert_eq!(
-            None,
+            Some(session_id.clone()),
             super::find_relay_confirmed_outbound_olm_session(
                 &state,
                 &bob_identity_key,
                 "cloudflare",
             ),
-            "A durable inbox ACK alone does not establish the sender ratchet",
+            "An exact durable inbox ACK permits same-relay reuse before the peer replies",
         );
 
         // The peer must actually decrypt the prekey and send a reply before
