@@ -125,6 +125,20 @@ internal interface OlmDeliveryQueueStore {
         "Queue store must implement atomic direct-message and encrypted local-copy persistence",
     )
 
+    fun insertDirectMessageWithLocalCopyAndConsumePendingIfAbsent(
+        deliveries: List<QueuedOlmDeviceDelivery>,
+        commit: DirectOutgoingMessageCommit,
+        localCopy: EncryptedOlmMessageEntity,
+        pendingIntent: EncryptedDirectPendingMessageEntity,
+    ): Int = throw UnsupportedOperationException(
+        "Queue store must implement atomic pending-intent and direct-message commits",
+    )
+
+    fun completePendingDirectMessageIfCommitted(
+        commit: DirectOutgoingMessageCommit,
+        pendingIntent: EncryptedDirectPendingMessageEntity,
+    ): Boolean = false
+
     /** Check all immutable delivery identity fields, independent of queue status. */
     fun hasMatchingDelivery(acknowledgement: OlmDeliveryAcknowledgement): Boolean
 
@@ -208,6 +222,7 @@ internal class OlmDeliveryQueue(
         conversationId: String? = null,
         conversationPeerUserId: String? = null,
         directMessageLocalCopy: EncryptedOlmMessageEntity? = null,
+        pendingDirectMessageToConsume: EncryptedDirectPendingMessageEntity? = null,
     ): Int {
         require(USER_ID_PATTERN.matches(ownerUserId)) { "Sender user ID has an invalid format" }
         require(DEVICE_ID_PATTERN.matches(senderDeviceId)) { "Sender device ID has an invalid format" }
@@ -221,6 +236,11 @@ internal class OlmDeliveryQueue(
         require(groupMessageCommit == null || directMessageCommit == null) { "A delivery batch cannot be both direct and group scoped" }
         require(directMessageLocalCopy == null || directMessageCommit != null) {
             "An encrypted sender-local copy must belong to a committed direct message"
+        }
+        require(pendingDirectMessageToConsume == null ||
+            (directMessageCommit != null && directMessageLocalCopy != null)
+        ) {
+            "A pending direct-message intent must be consumed with its encrypted local-copy commit"
         }
         val scopedGroupId = groupMessageCommit?.groupId ?: groupId
         val scopedMembershipEpoch = groupMessageCommit?.membershipEpoch ?: membershipEpoch
@@ -296,6 +316,21 @@ internal class OlmDeliveryQueue(
         }
         directMessageCommit?.let { commit ->
             require(commit.ownerUserId == ownerUserId && commit.senderDeviceId == senderDeviceId && commit.messageId == messageId && commit.conversationId == scopedConversationId && commit.conversationPeerUserId == scopedPeerUserId && commit.sentAtMillis >= 0L && commit.recipientDeviceCount == rows.size) { "Direct outgoing commit metadata does not match its durable delivery batch" }
+            if (pendingDirectMessageToConsume != null) {
+                require(
+                    pendingDirectMessageToConsume.ownerUserId == commit.ownerUserId &&
+                        pendingDirectMessageToConsume.conversationId == commit.conversationId &&
+                        pendingDirectMessageToConsume.conversationPeerUserId == commit.conversationPeerUserId &&
+                        pendingDirectMessageToConsume.messageId == commit.messageId &&
+                        pendingDirectMessageToConsume.sentAtMillis == commit.sentAtMillis
+                ) { "Pending direct-message identity does not match its outbox commit" }
+                return store.insertDirectMessageWithLocalCopyAndConsumePendingIfAbsent(
+                    rows,
+                    commit,
+                    requireNotNull(directMessageLocalCopy),
+                    pendingDirectMessageToConsume,
+                )
+            }
             return if (directMessageLocalCopy == null) {
                 store.insertDirectMessageIfAbsent(rows, commit)
             } else {
@@ -306,6 +341,11 @@ internal class OlmDeliveryQueue(
     }
 
     fun hasDirectMessageCommit(commit: DirectOutgoingMessageCommit): Boolean = store.hasDirectMessageCommit(commit)
+
+    fun completePendingDirectMessageIfCommitted(
+        commit: DirectOutgoingMessageCommit,
+        pendingIntent: EncryptedDirectPendingMessageEntity,
+    ): Boolean = store.completePendingDirectMessageIfCommitted(commit, pendingIntent)
 
     /** Check that an acknowledgement exactly identifies a durable outbox row. */
     fun hasMatchingDelivery(acknowledgement: OlmDeliveryAcknowledgement): Boolean =

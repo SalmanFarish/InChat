@@ -24,6 +24,49 @@ internal class OlmOutboundDeliveryCoordinator(
     private val senderMessageRepository: EncryptedOlmMessageRepository? = null,
 ) {
     /**
+     * Finish a pending retry whose immutable outbox commit already exists.
+     * This is deliberately callable before fetching Firebase device directories.
+     */
+    suspend fun completeCommittedPendingDirectMessage(
+        senderUserId: String,
+        senderDeviceId: String,
+        recipientUserId: String,
+        messageId: String,
+        conversationId: String,
+        sentAtMillis: Long,
+        text: String,
+        pendingIntent: EncryptedDirectPendingMessageEntity,
+    ): Boolean {
+        val commit = DirectOutgoingMessageCommit(
+            ownerUserId = senderUserId,
+            conversationId = conversationId,
+            conversationPeerUserId = recipientUserId,
+            messageId = messageId,
+            senderDeviceId = senderDeviceId,
+            sentAtMillis = sentAtMillis,
+            recipientDeviceCount = 1,
+        )
+        if (!queue.hasDirectMessageCommit(commit)) return false
+        val messages = requireNotNull(senderMessageRepository) {
+            "Encrypted message repository is required to recover a committed pending direct message"
+        }
+        messages.verifyExistingOutgoingMessage(
+            ownerUserId = senderUserId,
+            conversationId = conversationId,
+            conversationPeerUserId = recipientUserId,
+            messageId = messageId,
+            senderDeviceId = senderDeviceId,
+            sentAtMillis = sentAtMillis,
+            text = text,
+        )
+        check(queue.completePendingDirectMessageIfCommitted(commit, pendingIntent)) {
+            "Committed direct-message recovery lost its durable commit marker"
+        }
+        scheduleDelivery(senderUserId, senderDeviceId)
+        return true
+    }
+
+    /**
      * Prepare every independently encrypted copy before inserting any outbox
      * row. The queue store inserts the complete batch in one transaction.
      *
@@ -41,6 +84,7 @@ internal class OlmOutboundDeliveryCoordinator(
         text: String,
         recipientDevices: List<PublicDeviceKeyBundle>,
         senderDevices: List<PublicDeviceKeyBundle>,
+        pendingDirectMessageToConsume: EncryptedDirectPendingMessageEntity? = null,
     ): Int {
         require(recipientUserId != senderUserId) {
             "A direct message recipient must be another account"
@@ -130,6 +174,11 @@ internal class OlmOutboundDeliveryCoordinator(
         // A committed replay only repairs the WorkManager scheduling window.
         if (queue.hasDirectMessageCommit(directCommit)) {
             senderLocalMessage?.let { senderMessageRepository?.verifyOutgoingMessage(it) }
+            pendingDirectMessageToConsume?.let {
+                check(queue.completePendingDirectMessageIfCommitted(directCommit, it)) {
+                    "Committed direct-message recovery lost its durable commit marker"
+                }
+            }
             scheduleDelivery(senderUserId, senderDeviceId)
             return 0
         }
@@ -183,6 +232,7 @@ internal class OlmOutboundDeliveryCoordinator(
             conversationPeerUserId = recipientUserId,
             directMessageCommit = directCommit,
             directMessageLocalCopy = encryptedSenderLocalCopy,
+            pendingDirectMessageToConsume = pendingDirectMessageToConsume,
         )
         senderLocalMessage?.let { senderMessageRepository?.verifyOutgoingMessage(it) }
 

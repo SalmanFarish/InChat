@@ -17,6 +17,7 @@ internal data class PendingDirectMessageIntent(
     val messageId: String,
     val sentAtMillis: Long,
     val plaintext: String,
+    val encryptedRecord: EncryptedDirectPendingMessageEntity,
 )
 
 /** Prevents the immediate and periodic WorkManager chains from retrying the same pending intents concurrently. */
@@ -164,6 +165,7 @@ internal class EncryptedDirectPendingMessageRepository(
         messageId = messageId,
         sentAtMillis = sentAtMillis,
         plaintext = vault.decrypt(this),
+        encryptedRecord = this,
     )
 
     private fun validateScope(

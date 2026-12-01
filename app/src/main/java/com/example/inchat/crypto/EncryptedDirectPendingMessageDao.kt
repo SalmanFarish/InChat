@@ -41,6 +41,28 @@ interface EncryptedDirectPendingMessageDao {
     ): EncryptedDirectPendingMessageEntity?
 
     @Query(
+        "SELECT * FROM encrypted_direct_pending_messages " +
+            "WHERE ownerUserId = :ownerUserId AND conversationId = :conversationId " +
+            "AND messageId = :messageId LIMIT 1"
+    )
+    fun getPendingMessageInTransaction(
+        ownerUserId: String,
+        conversationId: String,
+        messageId: String,
+    ): EncryptedDirectPendingMessageEntity?
+
+    @Query(
+        "DELETE FROM encrypted_direct_pending_messages " +
+            "WHERE ownerUserId = :ownerUserId AND conversationId = :conversationId " +
+            "AND messageId = :messageId"
+    )
+    fun deletePendingMessageInTransaction(
+        ownerUserId: String,
+        conversationId: String,
+        messageId: String,
+    ): Int
+
+    @Query(
         "DELETE FROM encrypted_direct_pending_messages " +
             "WHERE ownerUserId = :ownerUserId AND conversationId = :conversationId " +
             "AND messageId = :messageId"

@@ -58,6 +58,7 @@ internal class OlmDirectMessageSendCoordinatorFactory(
                 database = database,
                 dao = database.olmDeliveryQueueDao(),
                 encryptedMessageDao = database.encryptedOlmMessageDao(),
+                pendingDirectMessageDao = database.encryptedDirectPendingMessageDao(),
             ),
         )
         val localMessages = EncryptedOlmMessageRepository(
@@ -137,6 +138,8 @@ internal class OlmDirectMessageSendCoordinator(
         messageId: String,
         sentAtMillis: Long,
         text: String,
+        pendingDirectMessageToConsume: EncryptedDirectPendingMessageEntity? = null,
+        recoverySenderDeviceId: String? = null,
     ): Int {
         require(senderUserId.isNotBlank() && recipientUserId.isNotBlank()) {
             "Direct message participants are missing"
@@ -146,6 +149,34 @@ internal class OlmDirectMessageSendCoordinator(
         }
         require(auth.currentUser?.uid == senderUserId) {
             "Authenticated account changed before encrypted direct-message send"
+        }
+        require((pendingDirectMessageToConsume == null) == (recoverySenderDeviceId == null)) {
+            "Pending recovery requires both its encrypted record and scheduled sender device"
+        }
+        pendingDirectMessageToConsume?.let { pending ->
+            require(
+                pending.ownerUserId == senderUserId &&
+                    pending.conversationId == conversationId &&
+                    pending.conversationPeerUserId == recipientUserId &&
+                    pending.messageId == messageId &&
+                    pending.sentAtMillis == sentAtMillis
+            ) { "Pending direct-message record does not match its recovery request" }
+            require(auth.currentUser?.uid == senderUserId) {
+                "Authenticated account changed before pending direct-message recovery"
+            }
+            if (outbound.completeCommittedPendingDirectMessage(
+                    senderUserId = senderUserId,
+                    senderDeviceId = requireNotNull(recoverySenderDeviceId),
+                    recipientUserId = recipientUserId,
+                    messageId = messageId,
+                    conversationId = conversationId,
+                    sentAtMillis = sentAtMillis,
+                    text = text,
+                    pendingIntent = pending,
+                )
+            ) {
+                return 0
+            }
         }
         require(
             conversationId == OlmAuthenticatedMessagePayloadCodec.directConversationId(
@@ -210,6 +241,7 @@ internal class OlmDirectMessageSendCoordinator(
             text = text,
             recipientDevices = recipientDevices,
             senderDevices = senderDevices,
+            pendingDirectMessageToConsume = pendingDirectMessageToConsume,
         )
     }
 }

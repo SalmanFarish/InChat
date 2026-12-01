@@ -25,6 +25,7 @@ internal class RoomOlmDeliveryQueueStore(
     private val database: RoomDatabase,
     private val dao: OlmDeliveryQueueDao,
     private val encryptedMessageDao: EncryptedOlmMessageDao? = null,
+    private val pendingDirectMessageDao: EncryptedDirectPendingMessageDao? = null,
 ) : OlmDeliveryQueueStore {
     override fun insertIfAbsent(deliveries: List<QueuedOlmDeviceDelivery>): Int {
         if (deliveries.isEmpty()) return 0
@@ -94,10 +95,42 @@ internal class RoomOlmDeliveryQueueStore(
         deliveries: List<QueuedOlmDeviceDelivery>,
         commit: DirectOutgoingMessageCommit,
         localCopy: EncryptedOlmMessageEntity,
+    ): Int = insertDirectMessageWithLocalCopyInternal(
+        deliveries = deliveries,
+        commit = commit,
+        localCopy = localCopy,
+        pendingIntent = null,
+    )
+
+    override fun insertDirectMessageWithLocalCopyAndConsumePendingIfAbsent(
+        deliveries: List<QueuedOlmDeviceDelivery>,
+        commit: DirectOutgoingMessageCommit,
+        localCopy: EncryptedOlmMessageEntity,
+        pendingIntent: EncryptedDirectPendingMessageEntity,
+    ): Int = insertDirectMessageWithLocalCopyInternal(
+        deliveries = deliveries,
+        commit = commit,
+        localCopy = localCopy,
+        pendingIntent = pendingIntent,
+    )
+
+    private fun insertDirectMessageWithLocalCopyInternal(
+        deliveries: List<QueuedOlmDeviceDelivery>,
+        commit: DirectOutgoingMessageCommit,
+        localCopy: EncryptedOlmMessageEntity,
+        pendingIntent: EncryptedDirectPendingMessageEntity?,
     ): Int {
         require(deliveries.isNotEmpty()) { "A committed direct message requires device deliveries" }
         val messageDao = requireNotNull(encryptedMessageDao) {
             "Encrypted message DAO is required for atomic sender-local-copy commits"
+        }
+        val pendingDao = if (pendingIntent != null) {
+            requirePendingIntentMatchesCommit(pendingIntent, commit)
+            requireNotNull(pendingDirectMessageDao) {
+                "Pending direct-message DAO is required for atomic pending-intent consumption"
+            }
+        } else {
+            pendingDirectMessageDao
         }
         require(
             localCopy.ownerUserId == commit.ownerUserId &&
@@ -136,9 +169,23 @@ internal class RoomOlmDeliveryQueueStore(
                 require(existingLocalCopy.matchesDirectLocalCopyIdentity(localCopy)) {
                     "Committed direct message has a conflicting encrypted sender-local copy"
                 }
-                // Never recreate acknowledged delivery rows or rewrite ciphertext on replay.
+                pendingIntent?.let {
+                    consumePendingIntentInTransaction(requireNotNull(pendingDao), it, requirePresent = false)
+                }
                 return@Callable 0
             }
+
+            pendingIntent?.let {
+                val current = requireNotNull(pendingDao).getPendingMessageInTransaction(
+                    it.ownerUserId,
+                    it.conversationId,
+                    it.messageId,
+                )
+                require(current == it) {
+                    "Pending direct-message intent was removed or changed before its outbox commit"
+                }
+            }
+
             check(existingLocalCopy == null) {
                 "Encrypted sender-local copy exists without its direct outbox commit"
             }
@@ -154,8 +201,85 @@ internal class RoomOlmDeliveryQueueStore(
             check(messageDao.insertMessageIfAbsentInTransaction(localCopy) != -1L) {
                 "Encrypted sender-local copy could not be committed with its outbox"
             }
+            pendingIntent?.let {
+                check(consumePendingIntentInTransaction(requireNotNull(pendingDao), it, requirePresent = true)) {
+                    "Pending direct-message intent could not be consumed with its outbox commit"
+                }
+            }
             inserted
         })
+    }
+
+    override fun completePendingDirectMessageIfCommitted(
+        commit: DirectOutgoingMessageCommit,
+        pendingIntent: EncryptedDirectPendingMessageEntity,
+    ): Boolean {
+        requirePendingIntentMatchesCommit(pendingIntent, commit)
+        val pendingDao = requireNotNull(pendingDirectMessageDao) {
+            "Pending direct-message DAO is required for atomic pending-intent completion"
+        }
+        val messageDao = requireNotNull(encryptedMessageDao) {
+            "Encrypted message DAO is required for pending-intent completion"
+        }
+        return database.runInTransaction(Callable {
+            val existingCommit = dao.getOutgoingDirectCommit(
+                commit.ownerUserId,
+                commit.conversationId,
+                commit.messageId,
+            ) ?: return@Callable false
+            require(existingCommit.matchesImmutableIdentity(commit)) {
+                "Outgoing direct message ID is already committed with different metadata"
+            }
+            check(
+                messageDao.getMessageInTransaction(
+                    commit.ownerUserId,
+                    commit.conversationId,
+                    commit.messageId,
+                ) != null
+            ) { "Committed direct message is missing its encrypted sender-local copy" }
+            consumePendingIntentInTransaction(pendingDao, pendingIntent, requirePresent = false)
+            true
+        })
+    }
+
+    private fun requirePendingIntentMatchesCommit(
+        pendingIntent: EncryptedDirectPendingMessageEntity,
+        commit: DirectOutgoingMessageCommit,
+    ) {
+        require(
+            pendingIntent.ownerUserId == commit.ownerUserId &&
+                pendingIntent.conversationId == commit.conversationId &&
+                pendingIntent.conversationPeerUserId == commit.conversationPeerUserId &&
+                pendingIntent.messageId == commit.messageId &&
+                pendingIntent.sentAtMillis == commit.sentAtMillis
+        ) { "Pending direct-message identity does not match its outbox commit" }
+    }
+
+    private fun consumePendingIntentInTransaction(
+        pendingDao: EncryptedDirectPendingMessageDao,
+        expected: EncryptedDirectPendingMessageEntity,
+        requirePresent: Boolean,
+    ): Boolean {
+        val current = pendingDao.getPendingMessageInTransaction(
+            expected.ownerUserId,
+            expected.conversationId,
+            expected.messageId,
+        )
+        if (current == null) {
+            check(!requirePresent) { "Pending direct-message intent disappeared before commit" }
+            return false
+        }
+        require(current == expected) {
+            "Pending direct-message intent changed before its atomic completion"
+        }
+        check(
+            pendingDao.deletePendingMessageInTransaction(
+                expected.ownerUserId,
+                expected.conversationId,
+                expected.messageId,
+            ) == 1
+        ) { "Pending direct-message intent could not be deleted in its outbox transaction" }
+        return true
     }
 
     /** Runs only inside the caller's SQLite transaction. */

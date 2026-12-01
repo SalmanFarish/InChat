@@ -591,13 +591,10 @@ class EncryptedOlmDeliveryWorker(
                     messageId = intent.messageId,
                     sentAtMillis = intent.sentAtMillis,
                     text = intent.plaintext,
+                    pendingDirectMessageToConsume = intent.encryptedRecord,
+                    recoverySenderDeviceId = senderDeviceId,
                 )
                 requireActiveIdentity()
-                repository.deletePendingOutgoingIntent(
-                    ownerUserId,
-                    intent.conversationId,
-                    intent.messageId,
-                )
                 committedCount++
             } catch (cancelled: CancellationException) {
                 throw cancelled
