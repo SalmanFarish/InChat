@@ -170,6 +170,9 @@ internal class OlmOutboundDeliveryCoordinator(
                 text = text,
             )
         }
+        require(pendingDirectMessageToConsume == null || senderLocalMessage != null) {
+            "Pending recovery requires an encrypted sender-local message repository"
+        }
         // Check the permanent commit ledger before claiming any one-time prekeys.
         // A committed replay only repairs the WorkManager scheduling window.
         if (queue.hasDirectMessageCommit(directCommit)) {
@@ -235,6 +238,16 @@ internal class OlmOutboundDeliveryCoordinator(
             pendingDirectMessageToConsume = pendingDirectMessageToConsume,
         )
         senderLocalMessage?.let { senderMessageRepository?.verifyOutgoingMessage(it) }
+
+        // A concurrent producer may have committed this message after the
+        // preflight check but before the Room transaction. That replay path
+        // deliberately leaves the pending row in place. Consume it only after
+        // verifying the existing encrypted local copy against this exact text.
+        if (inserted == 0 && pendingDirectMessageToConsume != null) {
+            check(queue.completePendingDirectMessageIfCommitted(directCommit, pendingDirectMessageToConsume)) {
+                "Committed direct-message recovery lost its durable commit marker"
+            }
+        }
 
         // WorkManager uses unique account/device work names, so replaying this
         // request is safe and can restore a missed immediate delivery trigger.

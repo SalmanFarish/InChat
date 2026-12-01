@@ -169,9 +169,10 @@ internal class RoomOlmDeliveryQueueStore(
                 require(existingLocalCopy.matchesDirectLocalCopyIdentity(localCopy)) {
                     "Committed direct message has a conflicting encrypted sender-local copy"
                 }
-                pendingIntent?.let {
-                    consumePendingIntentInTransaction(requireNotNull(pendingDao), it, requirePresent = false)
-                }
+                // The caller must compare the committed encrypted body with the
+                // pending plaintext before it is allowed to consume this row.
+                // This is the concurrent-winner path: leave the pending record
+                // intact until the coordinator completes that verification.
                 return@Callable 0
             }
 

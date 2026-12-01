@@ -251,6 +251,71 @@ class RoomOlmDirectMessageCommitAtomicityTest {
     }
 
     @Test
+    fun concurrentCommitReplayLeavesPendingIntentUntilContentIsVerified() = runBlocking {
+        val commit = DirectOutgoingMessageCommit(
+            "alice", "alice_bob", "bob", "pending-concurrent-replay", "alice-phone", 465L, 1,
+        )
+        val row = prepared("bob", "bob-phone")
+        val originalCopy = localCopy(commit, "bob-phone")
+        assertEquals(
+            1,
+            queue.enqueue(
+                ownerUserId = commit.ownerUserId,
+                senderDeviceId = commit.senderDeviceId,
+                messageId = commit.messageId,
+                prepared = listOf(row),
+                conversationId = commit.conversationId,
+                conversationPeerUserId = commit.conversationPeerUserId,
+                directMessageCommit = commit,
+                directMessageLocalCopy = originalCopy,
+            ),
+        )
+        val pending = pendingRecord(commit)
+        assertTrue(pendingMessageDao.insertPendingMessage(pending) != -1L)
+
+        // This models a competing producer that committed after the initial
+        // hasDirectMessageCommit() check. Immutable metadata matches, but the
+        // candidate encrypted body is different. The caller still has to verify
+        // that body before it may consume the pending intent.
+        val conflictingEncryptedBody = originalCopy.copy(
+            textCiphertextBase64 = "ZGlmZmVyZW50LWJvZHk=",
+        )
+        assertEquals(
+            0,
+            queue.enqueue(
+                ownerUserId = commit.ownerUserId,
+                senderDeviceId = commit.senderDeviceId,
+                messageId = commit.messageId,
+                prepared = listOf(row),
+                conversationId = commit.conversationId,
+                conversationPeerUserId = commit.conversationPeerUserId,
+                directMessageCommit = commit,
+                directMessageLocalCopy = conflictingEncryptedBody,
+                pendingDirectMessageToConsume = pending,
+            ),
+        )
+
+        // The Room replay path must not delete it. The coordinator performs
+        // the decrypt-and-compare verification before calling the completion API.
+        assertEquals(
+            pending,
+            pendingMessageDao.getPendingMessage(
+                commit.ownerUserId,
+                commit.conversationId,
+                commit.messageId,
+            ),
+        )
+        assertEquals(
+            1,
+            dao.getTargetStatesForDistribution(
+                commit.ownerUserId,
+                commit.senderDeviceId,
+                commit.messageId,
+            ).size,
+        )
+    }
+
+    @Test
     fun replayCompletesAnExistingCommitAndConsumesItsExactPendingIntent() = runBlocking {
         val commit = DirectOutgoingMessageCommit(
             "alice", "alice_bob", "bob", "pending-replay-completion", "alice-phone", 470L, 1,
