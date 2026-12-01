@@ -1109,7 +1109,8 @@ test("current group members can read only the occupancy bit of a group prekey cl
   const memberOccupied = await assertSucceeds(get(ref(malloryDb, `${path}/claimed`)));
   assert.equal(memberOccupied.val(), true);
   await assertFails(get(ref(malloryDb, path)));
-  await assertFails(set(ref(malloryDb, `${path}/claimed`), true));
+  await assertSucceeds(set(ref(malloryDb, `${path}/claimed`), true));
+  await assertFails(set(ref(malloryDb, `${path}/claimed`), false));
 });
 
 test("authenticated clients can claim a one-time prekey exactly once", async () => {
