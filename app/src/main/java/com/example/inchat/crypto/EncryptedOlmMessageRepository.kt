@@ -94,6 +94,46 @@ internal class EncryptedOlmMessageRepository(
             encrypted
         }
 
+    /** Verify a replayed pending intent against its already committed encrypted local copy. */
+    suspend fun verifyExistingOutgoingMessage(
+        ownerUserId: String,
+        conversationId: String,
+        conversationPeerUserId: String,
+        messageId: String,
+        senderDeviceId: String,
+        sentAtMillis: Long,
+        text: String,
+    ) = withContext(ioDispatcher) {
+        validateScope(ownerUserId, conversationId)
+        require(conversationId == OlmAuthenticatedMessagePayloadCodec.directConversationId(
+            ownerUserId,
+            conversationPeerUserId,
+        )) { "Pending outgoing message peer does not match its conversation" }
+        require(MESSAGE_ID_PATTERN.matches(messageId) && sentAtMillis >= 0L) {
+            "Pending outgoing message identity is invalid"
+        }
+        require(DEVICE_ID_PATTERN.matches(senderDeviceId) && text.isNotBlank()) {
+            "Pending outgoing message content or sender device is invalid"
+        }
+        requireAuthenticatedOwner(ownerUserId)
+        val existing = dao.getMessage(ownerUserId, conversationId, messageId)
+            ?: error("Committed direct message is missing its encrypted sender-local copy")
+        val decrypted = vault.decrypt(existing)
+        require(
+            decrypted.ownerUserId == ownerUserId &&
+                decrypted.conversationId == conversationId &&
+                decrypted.conversationPeerUserId == conversationPeerUserId &&
+                decrypted.messageId == messageId &&
+                decrypted.senderUserId == ownerUserId &&
+                decrypted.senderDeviceId == senderDeviceId &&
+                decrypted.recipientUserId == conversationPeerUserId &&
+                decrypted.sentAtMillis == sentAtMillis &&
+                decrypted.recipientDeviceId.isNotBlank() &&
+                decrypted.text == text
+        ) { "Pending direct message does not match its committed encrypted local copy" }
+        requireAuthenticatedOwner(ownerUserId)
+    }
+
     /** Verify the committed local copy by decrypting it and comparing all metadata and text. */
     suspend fun verifyOutgoingMessage(message: DecryptedOlmMessage) = withContext(ioDispatcher) {
         validateOutgoingMessage(message)
@@ -186,6 +226,7 @@ internal class EncryptedOlmMessageRepository(
         const val MAX_CONVERSATION_ID_LENGTH = 260
         val ACCOUNT_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,128}")
         val MESSAGE_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,128}")
+        val DEVICE_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,64}")
         val CONVERSATION_ID_PATTERN = Regex("[A-Za-z0-9_-]{3,260}")
     }
 }

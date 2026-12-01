@@ -1,5 +1,12 @@
 package com.example.inchat.crypto
 
+import android.util.Log
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+
 /**
  * Builds and durably hands off one isolated direct-text message to every
  * recipient device and every other published device owned by the sender.
@@ -16,6 +23,49 @@ internal class OlmOutboundDeliveryCoordinator(
     private val scheduleDelivery: (ownerUserId: String, senderDeviceId: String) -> Unit,
     private val senderMessageRepository: EncryptedOlmMessageRepository? = null,
 ) {
+    /**
+     * Finish a pending retry whose immutable outbox commit already exists.
+     * This is deliberately callable before fetching Firebase device directories.
+     */
+    suspend fun completeCommittedPendingDirectMessage(
+        senderUserId: String,
+        senderDeviceId: String,
+        recipientUserId: String,
+        messageId: String,
+        conversationId: String,
+        sentAtMillis: Long,
+        text: String,
+        pendingIntent: EncryptedDirectPendingMessageEntity,
+    ): Boolean {
+        val commit = DirectOutgoingMessageCommit(
+            ownerUserId = senderUserId,
+            conversationId = conversationId,
+            conversationPeerUserId = recipientUserId,
+            messageId = messageId,
+            senderDeviceId = senderDeviceId,
+            sentAtMillis = sentAtMillis,
+            recipientDeviceCount = 1,
+        )
+        if (!queue.hasDirectMessageCommit(commit)) return false
+        val messages = requireNotNull(senderMessageRepository) {
+            "Encrypted message repository is required to recover a committed pending direct message"
+        }
+        messages.verifyExistingOutgoingMessage(
+            ownerUserId = senderUserId,
+            conversationId = conversationId,
+            conversationPeerUserId = recipientUserId,
+            messageId = messageId,
+            senderDeviceId = senderDeviceId,
+            sentAtMillis = sentAtMillis,
+            text = text,
+        )
+        check(queue.completePendingDirectMessageIfCommitted(commit, pendingIntent)) {
+            "Committed direct-message recovery lost its durable commit marker"
+        }
+        scheduleDelivery(senderUserId, senderDeviceId)
+        return true
+    }
+
     /**
      * Prepare every independently encrypted copy before inserting any outbox
      * row. The queue store inserts the complete batch in one transaction.
@@ -34,6 +84,7 @@ internal class OlmOutboundDeliveryCoordinator(
         text: String,
         recipientDevices: List<PublicDeviceKeyBundle>,
         senderDevices: List<PublicDeviceKeyBundle>,
+        pendingDirectMessageToConsume: EncryptedDirectPendingMessageEntity? = null,
     ): Int {
         require(recipientUserId != senderUserId) {
             "A direct message recipient must be another account"
@@ -119,10 +170,18 @@ internal class OlmOutboundDeliveryCoordinator(
                 text = text,
             )
         }
+        require(pendingDirectMessageToConsume == null || senderLocalMessage != null) {
+            "Pending recovery requires an encrypted sender-local message repository"
+        }
         // Check the permanent commit ledger before claiming any one-time prekeys.
         // A committed replay only repairs the WorkManager scheduling window.
         if (queue.hasDirectMessageCommit(directCommit)) {
             senderLocalMessage?.let { senderMessageRepository?.verifyOutgoingMessage(it) }
+            pendingDirectMessageToConsume?.let {
+                check(queue.completePendingDirectMessageIfCommitted(directCommit, it)) {
+                    "Committed direct-message recovery lost its durable commit marker"
+                }
+            }
             scheduleDelivery(senderUserId, senderDeviceId)
             return 0
         }
@@ -134,15 +193,37 @@ internal class OlmOutboundDeliveryCoordinator(
             senderMessageRepository?.prepareOutgoingMessage(it)
         }
 
-        // Do not enqueue a partial fan-out if any target cannot be prepared.
-        val prepared = targetPayloads.map { (target, payload) ->
-            preparer.prepareFirstMessage(payload, target.device).also { delivery ->
-                require(delivery.recipientUserId == payload.recipientUserId &&
-                    delivery.recipientDeviceId == payload.recipientDeviceId
-                ) {
-                    "Prepared encrypted delivery does not match its authenticated target"
+        // These targets have independent remote prekey claims. Overlap their
+        // Firebase waits, but cap concurrency so a large multi-device account
+        // cannot create an unbounded burst. Native Olm transitions remain
+        // serialized by OlmSessionRepository's exclusive device-state lock.
+        // awaitAll fails the whole preparation scope before the atomic queue commit.
+        val preparationStartedAtNanos = System.nanoTime()
+        val preparationLimit = Semaphore(MAX_CONCURRENT_OLM_DEVICE_PREPARATIONS)
+        val prepared = coroutineScope {
+            targetPayloads.map { (target, payload) ->
+                async {
+                    preparationLimit.withPermit {
+                        preparer.prepareFirstMessage(payload, target.device).also { delivery ->
+                            require(
+                                delivery.recipientUserId == payload.recipientUserId &&
+                                    delivery.recipientDeviceId == payload.recipientDeviceId
+                            ) {
+                                "Prepared encrypted delivery does not match its authenticated target"
+                            }
+                        }
+                    }
                 }
-            }
+            }.awaitAll()
+        }
+        val preparationDurationMs =
+            ((System.nanoTime() - preparationStartedAtNanos) / 1_000_000L).coerceAtLeast(0L)
+        runCatching {
+            Log.i(
+                "OlmOutboundDelivery",
+                "[Timing] prepareFanOut messageId=$messageId, targets=${prepared.size}, " +
+                    "durationMs=$preparationDurationMs",
+            )
         }
 
         val inserted = queue.enqueue(
@@ -154,8 +235,19 @@ internal class OlmOutboundDeliveryCoordinator(
             conversationPeerUserId = recipientUserId,
             directMessageCommit = directCommit,
             directMessageLocalCopy = encryptedSenderLocalCopy,
+            pendingDirectMessageToConsume = pendingDirectMessageToConsume,
         )
         senderLocalMessage?.let { senderMessageRepository?.verifyOutgoingMessage(it) }
+
+        // A concurrent producer may have committed this message after the
+        // preflight check but before the Room transaction. That replay path
+        // deliberately leaves the pending row in place. Consume it only after
+        // verifying the existing encrypted local copy against this exact text.
+        if (inserted == 0 && pendingDirectMessageToConsume != null) {
+            check(queue.completePendingDirectMessageIfCommitted(directCommit, pendingDirectMessageToConsume)) {
+                "Committed direct-message recovery lost its durable commit marker"
+            }
+        }
 
         // WorkManager uses unique account/device work names, so replaying this
         // request is safe and can restore a missed immediate delivery trigger.
@@ -163,3 +255,5 @@ internal class OlmOutboundDeliveryCoordinator(
         return inserted
     }
 }
+
+internal const val MAX_CONCURRENT_OLM_DEVICE_PREPARATIONS = 3

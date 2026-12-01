@@ -56,8 +56,12 @@ class EncryptedDirectPendingMessageRepositoryTest {
             vault = EncryptedDirectPendingMessageVault(keyAlias),
             authenticatedUserId = { activeAccount },
         )
-        assertEquals(text, reopened.pendingOutgoingIntents("alice").single().plaintext)
-        assertEquals(text, reopened.observePendingOutgoingIntents("alice", "alice_bob", "bob").first().single().plaintext)
+        val recovered = reopened.pendingOutgoingIntents("alice").single()
+        assertEquals(text, recovered.plaintext)
+        assertEquals(stored, recovered.encryptedRecord)
+        val observed = reopened.observePendingOutgoingIntents("alice", "alice_bob", "bob").first().single()
+        assertEquals(text, observed.plaintext)
+        assertEquals(stored, observed.encryptedRecord)
     }
 
     @Test

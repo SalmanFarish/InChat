@@ -25,6 +25,29 @@ class OlmOutboundDeliveryPreparerTest {
     }
 
     @Test
+    fun legacyEstablishedSessionIsNotReusedWithoutRelayConfirmation() = runBlocking {
+        val recipient = bundle("bob-phone")
+        val directory = FakeDirectory()
+        val sessions = FakeSessions(
+            localDeviceId = "alice-phone",
+            establishedSessionId = "legacy-unconfirmed-session",
+            relayConfirmedSessionId = null,
+        )
+        val preparer = OlmOutboundDeliveryPreparer(
+            directory = directory,
+            sessions = sessions,
+            trustVerifier = OlmDeviceTrustVerifier { _, _, _ -> true },
+        )
+
+        val prepared = preparer.prepareFirstMessage(payload(recipient.deviceId), recipient)
+
+        assertEquals("new-olm-session", prepared.sessionId)
+        assertEquals(1, directory.claims)
+        assertEquals(1, sessions.createdSessions)
+        assertEquals(1, sessions.encryptedMessages)
+    }
+
+    @Test
     fun unestablishedSessionCreatesFreshPrekeyHandshakeForEachMessage() = runBlocking {
         val recipient = bundle("bob-phone")
         val directory = FakeDirectory()
@@ -116,6 +139,7 @@ class OlmOutboundDeliveryPreparerTest {
     private class FakeSessions(
         override val localDeviceId: String,
         private val establishedSessionId: String?,
+        private val relayConfirmedSessionId: String? = establishedSessionId,
         private val expectedPreKeyKind: String = "one_time",
     ) : OlmOutboundSessionRepository {
         var createdSessions = 0
@@ -124,6 +148,11 @@ class OlmOutboundDeliveryPreparerTest {
 
         override fun findEstablishedOutboundSession(remoteDevice: PublicDeviceKeyBundle): String? =
             establishedSessionId
+
+        override fun findRelayConfirmedOutboundSession(
+            remoteDevice: PublicDeviceKeyBundle,
+            relayOrigin: OlmRelayOrigin,
+        ): String? = relayConfirmedSessionId
 
         override fun createOutboundSession(
             remoteDevice: PublicDeviceKeyBundle,

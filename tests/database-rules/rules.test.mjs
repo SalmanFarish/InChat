@@ -972,6 +972,7 @@ test("a user cannot publish or replace another user's device bundle", async () =
 function directPreKeyClaim(claimantUid, peerUid) {
   return {
     claimantUid,
+    claimed: true,
     conversationType: "direct",
     conversationId: [claimantUid, peerUid].sort().join("_"),
     conversationPeerUserId: peerUid,
@@ -981,6 +982,7 @@ function directPreKeyClaim(claimantUid, peerUid) {
 function groupPreKeyClaim(claimantUid, groupId = "group", membershipEpoch = 3) {
   return {
     claimantUid,
+    claimed: true,
     conversationType: "group",
     conversationId: groupId,
     membershipEpoch,
@@ -1025,7 +1027,7 @@ test("a prekey claim requires a claimant-owned reverse index and users cannot ed
   await assertFails(set(ref(bobDb, indexPath), false));
 });
 
-test("prekey claim metadata is visible only to its owner and claimant", async () => {
+test("prekey claim metadata stays private while its occupancy bit is visible", async () => {
   const aliceDb = testEnv.authenticatedContext("alice").database();
   const bobDb = testEnv.authenticatedContext("bob").database();
   const malloryDb = testEnv.authenticatedContext("mallory").database();
@@ -1037,6 +1039,78 @@ test("prekey claim metadata is visible only to its owner and claimant", async ()
   await assertSucceeds(get(ref(aliceDb, path)));
   await assertSucceeds(get(ref(bobDb, path)));
   await assertFails(get(ref(malloryDb, path)));
+
+  const occupied = await assertSucceeds(get(ref(bobDb, `${path}/claimed`)));
+  assert.equal(occupied.val(), true);
+  await assertFails(get(ref(malloryDb, `${path}/claimed`)));
+  await assertFails(get(ref(malloryDb, `${path}/claimantUid`)));
+
+  // A direct-chat peer can read only the occupancy bit on a self-device claim.
+  const peerClaimPath = "deviceKeyClaims/alice/device-alice-1/peer-claim";
+  await assertSucceeds(set(
+    ref(aliceDb, "deviceKeyClaimsByClaimant/alice/alice/device-alice-1/peer-claim"),
+    true,
+  ));
+  await assertSucceeds(set(ref(aliceDb, peerClaimPath), directPreKeyClaim("alice", "bob")));
+  const peerOccupied = await assertSucceeds(get(ref(bobDb, `${peerClaimPath}/claimed`)));
+  assert.equal(peerOccupied.val(), true);
+  await assertFails(get(ref(bobDb, peerClaimPath)));
+  await assertFails(set(ref(malloryDb, `${peerClaimPath}/claimed`), true));
+});
+
+test("legacy prekey claims can be backfilled only by their conversation participants", async () => {
+  const aliceDb = testEnv.authenticatedContext("alice").database();
+  const bobDb = testEnv.authenticatedContext("bob").database();
+  const malloryDb = testEnv.authenticatedContext("mallory").database();
+  const path = "deviceKeyClaims/alice/device-alice-1/one-time-1";
+
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await set(ref(context.database(), path), {
+      claimantUid: "alice",
+      conversationType: "direct",
+      conversationId: "alice_bob",
+      conversationPeerUserId: "bob",
+    });
+  });
+
+  // Bob is the authenticated peer, but not the original claimant or device owner.
+  await assertSucceeds(set(ref(bobDb, `${path}/claimed`), true));
+  const occupied = await assertSucceeds(get(ref(bobDb, `${path}/claimed`)));
+  assert.equal(occupied.val(), true);
+  await assertFails(get(ref(bobDb, path)));
+  await assertFails(get(ref(malloryDb, `${path}/claimed`)));
+  await assertFails(set(ref(malloryDb, `${path}/claimed`), true));
+  await assertFails(set(ref(bobDb, `${path}/claimed`), false));
+  await assertFails(set(ref(bobDb, `${path}/claimed`), null));
+  await assertSucceeds(get(ref(aliceDb, path)));
+});
+
+test("current group members can read only the occupancy bit of a group prekey claim", async () => {
+  const aliceDb = testEnv.authenticatedContext("alice").database();
+  const bobDb = testEnv.authenticatedContext("bob").database();
+  const malloryDb = testEnv.authenticatedContext("mallory").database();
+  const path = "deviceKeyClaims/alice/device-alice-1/group-one-time-1";
+
+  await testEnv.withSecurityRulesDisabled(async (context) => {
+    await update(ref(context.database(), "chats/group"), {
+      members: { alice: "admin", bob: "member", mallory: "member" },
+      cryptoMembership: {
+        epoch: 3,
+        members: { alice: "admin", bob: "member", mallory: "member" },
+      },
+    });
+  });
+  await assertSucceeds(set(
+    ref(bobDb, "deviceKeyClaimsByClaimant/bob/alice/device-alice-1/group-one-time-1"),
+    true,
+  ));
+  await assertSucceeds(set(ref(bobDb, path), groupPreKeyClaim("bob")));
+
+  const memberOccupied = await assertSucceeds(get(ref(malloryDb, `${path}/claimed`)));
+  assert.equal(memberOccupied.val(), true);
+  await assertFails(get(ref(malloryDb, path)));
+  await assertSucceeds(set(ref(malloryDb, `${path}/claimed`), true));
+  await assertFails(set(ref(malloryDb, `${path}/claimed`), false));
 });
 
 test("authenticated clients can claim a one-time prekey exactly once", async () => {
