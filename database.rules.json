@@ -394,6 +394,11 @@
             },
             "$other": {
               ".validate": "false"
+            },
+            "claimed": {
+              ".read": "auth != null",
+              ".write": "auth != null && !root.child('accountDeletionLocks').child(auth.uid).exists() && root.child('deviceKeys').child($uid).child($deviceId).exists() && root.child('deviceKeyClaims').child($uid).child($deviceId).child($keyId).exists() && newData.isBoolean() && newData.val() === true && (!data.exists() || data.val() === true)",
+              ".validate": "newData.isBoolean() && newData.val() === true"
             }
           }
         }

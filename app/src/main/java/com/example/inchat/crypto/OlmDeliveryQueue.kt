@@ -5,6 +5,13 @@ import java.security.MessageDigest
 /** Shared hard cap for any per-message Olm fan-out (direct or group). */
 internal const val MAX_OLM_DEVICE_DELIVERY_TARGETS = 256
 
+/** A delivery failure caused by immutable authorization or device state, not a transient network issue. */
+internal class OlmPermanentDeliveryFailureException(
+    override val message: String,
+    val errorCode: String = "permanent_delivery_failure",
+    cause: Throwable? = null,
+) : Exception(message, cause)
+
 /**
  * Validate a group-scoped outbox row against one authoritative membership
  * snapshot. Direct rows deliberately do not pass this check.

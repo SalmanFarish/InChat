@@ -7,6 +7,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
+import com.google.firebase.database.DatabaseException
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ServerValue
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -246,45 +247,155 @@ internal class DeviceKeyDirectoryRepository(
             "Authenticated account changed while resolving the one-time prekey"
         }
 
-        // Create the claimant-owned reverse index first. The database rules
-        // require this marker before accepting the immutable one-time claim.
-        // If the app stops between these writes, account deletion can safely
-        // remove the dangling marker; it can never leave an unindexed claim.
+        // The reverse index is committed first so account deletion can always
+        // find claims created by this account, including an interrupted handshake.
         val claimantIndexReference = database.reference
             .child(CLAIMANT_INDEX_NODE)
             .child(claimantUid)
             .child(targetUid)
             .child(deviceId)
             .child(keyId)
-        // Rules allow an owner to write the same true marker again. This keeps
-        // interrupted retries idempotent without a read-before-write round trip.
-        claimantIndexReference.setValue(true).await()
-
         val claimReference = database.reference
             .child(CLAIMS_NODE)
             .child(targetUid)
             .child(deviceId)
             .child(keyId)
 
+        val indexWriteStartedAt = System.nanoTime()
+        try {
+            claimantIndexReference.setValue(true).await()
+            Log.i(
+                TAG,
+                "[Timing] prekeyClaimantIndexWrite targetDevice=$deviceId, keyId=$keyId, " +
+                    "durationMs=${elapsedMillisSince(indexWriteStartedAt)}",
+            )
+        } catch (error: DatabaseException) {
+            val denied = isPermissionDenied(error)
+            Log.w(
+                TAG,
+                "[Timing] prekeyClaimantIndexWrite failed targetDevice=$deviceId, keyId=$keyId, " +
+                    "permissionDenied=$denied, durationMs=${elapsedMillisSince(indexWriteStartedAt)}",
+                error,
+            )
+            if (!denied) throw error
+
+            val freshDevices = try {
+                getUserDevices(targetUid)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (refreshError: Exception) {
+                refreshError.addSuppressed(error)
+                throw refreshError
+            }
+            if (freshDevices.none { it.deviceId == deviceId }) {
+                throw OlmPermanentDeliveryFailureException(
+                    "Target device $deviceId for user $targetUid is no longer published or was revoked",
+                    "DEVICE_REVOKED",
+                    error,
+                )
+            }
+            throw OlmPermanentDeliveryFailureException(
+                "Firebase rejected the claimant index for still-published device $deviceId; " +
+                    "check the active account-deletion lock and deployed database rules",
+                "CLAIMANT_INDEX_PERMISSION_DENIED",
+                error,
+            )
+        }
+
+        val claimWriteStartedAt = System.nanoTime()
         return try {
-            // A conditional RTDB write is evaluated atomically by the server.
-            // The pre-created reverse index is mandatory in the claim rule.
             claimReference.setValue(claimRecord).await()
+            Log.i(
+                TAG,
+                "[Timing] prekeyClaimWrite succeeded targetDevice=$deviceId, keyId=$keyId, " +
+                    "durationMs=${elapsedMillisSince(claimWriteStartedAt)}",
+            )
             true
-        } catch (error: com.google.firebase.database.DatabaseException) {
-            if (error.message?.contains("Permission denied", ignoreCase = true) == true) {
-                // Permission denial is definitive: this claim did not commit.
-                // Remove our unused marker; if cleanup itself fails, account
-                // deletion will find and remove it later.
-                runCatching { claimantIndexReference.removeValue().await() }
+        } catch (error: DatabaseException) {
+            val denied = isPermissionDenied(error)
+            Log.w(
+                TAG,
+                "[Timing] prekeyClaimWrite failed targetDevice=$deviceId, keyId=$keyId, " +
+                    "permissionDenied=$denied, durationMs=${elapsedMillisSince(claimWriteStartedAt)}",
+                error,
+            )
+            if (!denied) throw error
+
+            // The parent claim is private. This one-way child marker exposes only
+            // occupancy, never who claimed the key or for which conversation.
+            // Its write rule requires an existing immutable claim, and also
+            // backfills this marker for older claim records.
+            val occupancyProbeStartedAt = System.nanoTime()
+            try {
+                claimReference.child(CLAIMED_STATUS_FIELD).setValue(true).await()
+                Log.i(
+                    TAG,
+                    "[Timing] prekeyClaimOccupancyProbe occupied=true, targetDevice=$deviceId, " +
+                        "keyId=$keyId, durationMs=${elapsedMillisSince(occupancyProbeStartedAt)}",
+                )
+                // Keep the reverse-index marker. It may already be the marker
+                // for this account's earlier claim; account deletion cleans it.
                 false
-            } else {
-                // A transport failure may have happened after the server
-                // committed the claim, so retain the marker for safe cleanup.
-                throw error
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (probeError: DatabaseException) {
+                if (!isPermissionDenied(probeError)) {
+                    probeError.addSuppressed(error)
+                    throw probeError
+                }
+
+                Log.i(
+                    TAG,
+                    "[Timing] prekeyClaimOccupancyProbe occupied=false, targetDevice=$deviceId, " +
+                        "keyId=$keyId, durationMs=${elapsedMillisSince(occupancyProbeStartedAt)}",
+                )
+                // The claim does not exist (or the target/device policy rejected
+                // the probe). Never treat an authorization failure as OTK collision.
+                val freshDevices = try {
+                    getUserDevices(targetUid)
+                } catch (refreshCancelled: CancellationException) {
+                    throw refreshCancelled
+                } catch (refreshError: Exception) {
+                    refreshError.addSuppressed(error)
+                    refreshError.addSuppressed(probeError)
+                    throw refreshError
+                }
+                if (freshDevices.none { it.deviceId == deviceId }) {
+                    throw OlmPermanentDeliveryFailureException(
+                        "Target device $deviceId for user $targetUid is no longer published or was revoked",
+                        "DEVICE_REVOKED",
+                        probeError,
+                    )
+                }
+
+                try {
+                    claimantIndexReference.removeValue().await()
+                } catch (cleanupCancelled: CancellationException) {
+                    throw cleanupCancelled
+                } catch (cleanupError: Exception) {
+                    Log.w(
+                        TAG,
+                        "Could not remove unused prekey reverse-index marker for device $deviceId and key $keyId",
+                        cleanupError,
+                    )
+                }
+
+                throw OlmPermanentDeliveryFailureException(
+                    "Firebase rejected the prekey claim for still-published device $deviceId; " +
+                        "check conversation authorization, blocking, account-deletion state, and deployed rules",
+                    "PREKEY_CLAIM_AUTHORIZATION_DENIED",
+                    probeError,
+                )
             }
         }
     }
+
+    private fun isPermissionDenied(error: DatabaseException): Boolean =
+        error.message?.contains("Permission denied", ignoreCase = true) == true
+
+    private fun elapsedMillisSince(startedAtNanos: Long): Long =
+        ((System.nanoTime() - startedAtNanos) / 1_000_000L).coerceAtLeast(0L)
+
 
     /**
      * Claim the first available one-time prekey for a specific remote device.
@@ -491,6 +602,7 @@ internal class DeviceKeyDirectoryRepository(
     )
 
     private companion object {
+        const val CLAIMED_STATUS_FIELD = "claimed"
         const val TAG = "DeviceKeyDirectory"
         const val MAX_FCM_TOKEN_LENGTH = 4096
         const val PRIVATE_USERS_NODE = "privateUsers"

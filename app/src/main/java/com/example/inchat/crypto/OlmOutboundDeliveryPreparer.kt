@@ -82,6 +82,7 @@ internal data class OlmPreKeyClaimScope(
                 }
                 mapOf(
                     "claimantUid" to claimantUid,
+                    "claimed" to true,
                     "conversationType" to conversationType,
                     "conversationId" to conversationId,
                     "conversationPeerUserId" to peerUid,
@@ -98,6 +99,7 @@ internal data class OlmPreKeyClaimScope(
                 }
                 mapOf(
                     "claimantUid" to claimantUid,
+                    "claimed" to true,
                     "conversationType" to conversationType,
                     "conversationId" to conversationId,
                     "membershipEpoch" to requireNotNull(membershipEpoch),
