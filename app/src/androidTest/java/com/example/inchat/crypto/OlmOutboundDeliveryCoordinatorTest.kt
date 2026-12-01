@@ -4,7 +4,11 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import java.util.concurrent.atomic.AtomicInteger
 
 class OlmOutboundDeliveryCoordinatorTest {
     @Test
@@ -62,6 +66,80 @@ class OlmOutboundDeliveryCoordinatorTest {
         })
         assertTrue(store.rows.values.all { it.ownerUserId == "alice" })
         assertTrue(store.rows.values.all { it.senderDeviceId == "sender-phone" })
+    }
+
+    @Test
+    fun preparesAtMostThreeDeviceTargetsConcurrently() = runBlocking {
+        val events = mutableListOf<String>()
+        val store = RecordingStore(events)
+        val releasePreparations = CompletableDeferred<Unit>()
+        val threePreparationsStarted = CompletableDeferred<Unit>()
+        val activePreparations = AtomicInteger(0)
+        val peakPreparations = AtomicInteger(0)
+        val preparer = OlmFirstMessagePreparer { payload, _ ->
+            val active = activePreparations.incrementAndGet()
+            peakPreparations.updateAndGet { previous -> maxOf(previous, active) }
+            if (active == MAX_CONCURRENT_OLM_DEVICE_PREPARATIONS) {
+                threePreparationsStarted.complete(Unit)
+            }
+            try {
+                releasePreparations.await()
+                val sessionId = "session-${payload.recipientDeviceId}"
+                PreparedOlmDelivery(
+                    recipientUserId = payload.recipientUserId,
+                    recipientDeviceId = payload.recipientDeviceId,
+                    sessionId = sessionId,
+                    envelope = EncryptedOlmEnvelopeCodec.encode(
+                        EncryptedOlmEnvelope(
+                            senderDeviceId = "sender-phone",
+                            recipientDeviceId = payload.recipientDeviceId,
+                            sessionId = sessionId,
+                            ciphertext = byteArrayOf(1, 2),
+                        ),
+                    ),
+                )
+            } finally {
+                activePreparations.decrementAndGet()
+            }
+        }
+        val coordinator = OlmOutboundDeliveryCoordinator(
+            preparer = preparer,
+            queue = OlmDeliveryQueue(store),
+            trustVerifier = trusted(
+                trustKey("bob", "recipient-one"),
+                trustKey("bob", "recipient-two"),
+                trustKey("bob", "recipient-three"),
+                trustKey("alice", "sender-tablet"),
+            ),
+            scheduleDelivery = { _, _ -> },
+        )
+
+        val sending = async {
+            coordinator.enqueueDirectTextMessage(
+                senderUserId = "alice",
+                senderDeviceId = "sender-phone",
+                recipientUserId = "bob",
+                messageId = "bounded-parallel-fanout",
+                conversationId = "alice_bob",
+                sentAtMillis = 15_000L,
+                text = "bounded concurrent preparation",
+                recipientDevices = listOf(
+                    bundle("recipient-one"),
+                    bundle("recipient-two"),
+                    bundle("recipient-three"),
+                ),
+                senderDevices = listOf(bundle("sender-phone"), bundle("sender-tablet")),
+            )
+        }
+
+        withTimeout(3_000L) { threePreparationsStarted.await() }
+        assertEquals(MAX_CONCURRENT_OLM_DEVICE_PREPARATIONS, activePreparations.get())
+        releasePreparations.complete(Unit)
+
+        assertEquals(4, sending.await())
+        assertEquals(MAX_CONCURRENT_OLM_DEVICE_PREPARATIONS, peakPreparations.get())
+        assertEquals(4, store.rows.size)
+        assertEquals(listOf("insert:4"), events)
     }
 
     @Test

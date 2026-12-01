@@ -1,5 +1,7 @@
 package com.example.inchat.crypto
 
+import android.util.Log
+
 /** A first encrypted message plus the Olm session that was created for its target device. */
 internal data class PreparedOlmDelivery(
     val recipientUserId: String,
@@ -20,12 +22,12 @@ internal data class PreparedOlmDelivery(
  * durable Room outbox; this class itself never transmits application messages.
  */
 /**
- * Keep secure first-message setup bounded. RTDB key claims are multiple network
- * operations, so probing an entire 20-key bundle serially can stall a send.
- * A small deterministic sample preserves OTK use when available; the signed
- * fallback key is the protocol-supported path when sampled keys are already claimed.
+ * Keep secure first-message setup bounded. Each claim is a server round trip;
+ * after one deterministic claim attempt, use the signed reusable fallback key
+ * when that one-time key has already been consumed. This avoids multiplying
+ * serial Firebase claim latency across every device in the fan-out.
  */
-internal const val MAX_ONE_TIME_PREKEY_CLAIM_ATTEMPTS = 3
+internal const val MAX_ONE_TIME_PREKEY_CLAIM_ATTEMPTS = 1
 
 internal fun selectOneTimePrekeyClaimCandidates(
     oneTimeKeys: List<SignedOlmPreKey>,
@@ -201,10 +203,13 @@ internal class OlmOutboundDeliveryPreparer(
         // ciphertext-receipt ACK has been reconciled and the session is bound to
         // the same relay FIFO. Unmarked legacy sessions take one fresh handshake;
         // they are never silently moved between independently ordered mailboxes.
+        val prepareStartedAtNanos = System.nanoTime()
         val establishedSessionId = sessions.findRelayConfirmedOutboundSession(
             remoteDevice = remoteDevice,
             relayOrigin = expectedRelayOrigin,
         )
+        var claimAttempts = 0
+        var usedFallback = false
         val sessionId = establishedSessionId ?: run {
             val claimScope = OlmPreKeyClaimScope.direct(
                 conversationId = payload.conversationId,
@@ -218,6 +223,7 @@ internal class OlmOutboundDeliveryPreparer(
             )
             var claimedPreKey: SignedOlmPreKey? = null
             for (candidate in candidates) {
+                claimAttempts++
                 if (directory.claimOneTimePreKey(
                         targetUid = recipientUserId,
                         deviceId = recipientDeviceId,
@@ -236,6 +242,7 @@ internal class OlmOutboundDeliveryPreparer(
             // Do not scan all 20 OTKs over the network. If this message's small,
             // deterministic sample is already claimed, the signed fallback is the
             // intended reusable prekey path and avoids serial claim latency.
+            usedFallback = claimedPreKey == null
             val selectedPreKey = claimedPreKey ?: requireNotNull(remoteDevice.fallbackKey) {
                 "Recipient device has no signed fallback prekey"
             }
@@ -248,6 +255,17 @@ internal class OlmOutboundDeliveryPreparer(
             sessionId = sessionId,
             payload = payload,
         )
+        val prepareDurationMs =
+            ((System.nanoTime() - prepareStartedAtNanos) / 1_000_000L).coerceAtLeast(0L)
+        runCatching {
+            Log.i(
+                "OlmOutboundDelivery",
+                "[Timing] prepareTarget device=$recipientDeviceId, " +
+                    "reusedRelayConfirmedSession=${establishedSessionId != null}, " +
+                    "claimAttempts=$claimAttempts, usedFallback=$usedFallback, " +
+                    "durationMs=$prepareDurationMs",
+            )
+        }
         return PreparedOlmDelivery(
             recipientUserId = recipientUserId,
             recipientDeviceId = remoteDevice.deviceId,

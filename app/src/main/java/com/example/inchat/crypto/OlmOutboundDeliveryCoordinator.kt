@@ -1,5 +1,12 @@
 package com.example.inchat.crypto
 
+import android.util.Log
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+
 /**
  * Builds and durably hands off one isolated direct-text message to every
  * recipient device and every other published device owned by the sender.
@@ -134,15 +141,37 @@ internal class OlmOutboundDeliveryCoordinator(
             senderMessageRepository?.prepareOutgoingMessage(it)
         }
 
-        // Do not enqueue a partial fan-out if any target cannot be prepared.
-        val prepared = targetPayloads.map { (target, payload) ->
-            preparer.prepareFirstMessage(payload, target.device).also { delivery ->
-                require(delivery.recipientUserId == payload.recipientUserId &&
-                    delivery.recipientDeviceId == payload.recipientDeviceId
-                ) {
-                    "Prepared encrypted delivery does not match its authenticated target"
+        // These targets have independent remote prekey claims. Overlap their
+        // Firebase waits, but cap concurrency so a large multi-device account
+        // cannot create an unbounded burst. Native Olm transitions remain
+        // serialized by OlmSessionRepository's exclusive device-state lock.
+        // awaitAll fails the whole preparation scope before the atomic queue commit.
+        val preparationStartedAtNanos = System.nanoTime()
+        val preparationLimit = Semaphore(MAX_CONCURRENT_OLM_DEVICE_PREPARATIONS)
+        val prepared = coroutineScope {
+            targetPayloads.map { (target, payload) ->
+                async {
+                    preparationLimit.withPermit {
+                        preparer.prepareFirstMessage(payload, target.device).also { delivery ->
+                            require(
+                                delivery.recipientUserId == payload.recipientUserId &&
+                                    delivery.recipientDeviceId == payload.recipientDeviceId
+                            ) {
+                                "Prepared encrypted delivery does not match its authenticated target"
+                            }
+                        }
+                    }
                 }
-            }
+            }.awaitAll()
+        }
+        val preparationDurationMs =
+            ((System.nanoTime() - preparationStartedAtNanos) / 1_000_000L).coerceAtLeast(0L)
+        runCatching {
+            Log.i(
+                "OlmOutboundDelivery",
+                "[Timing] prepareFanOut messageId=$messageId, targets=${prepared.size}, " +
+                    "durationMs=$preparationDurationMs",
+            )
         }
 
         val inserted = queue.enqueue(
@@ -163,3 +192,5 @@ internal class OlmOutboundDeliveryCoordinator(
         return inserted
     }
 }
+
+internal const val MAX_CONCURRENT_OLM_DEVICE_PREPARATIONS = 3
