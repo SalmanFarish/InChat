@@ -90,8 +90,9 @@ class EncryptedOlmAcknowledgementWakeWorker(
                         Log.w(TAG, "Encrypted acknowledgement wake-up will be retried.", failure)
                         Result.retry()
                     } else {
-                        // Sender ACK state is durable in Firebase. Stop an unbounded
-                        // FCM retry chain and let the sender's recovery poll reconcile it.
+                        // The ACK remains durable in the active relay while the sender's
+                        // Room outbox stays pending. Stop an unbounded FCM retry chain and
+                        // let the sender's recovery poll reconcile it.
                         Log.w(TAG, "Stopping repeated acknowledgement wake-up attempts; durable ACK recovery remains active.", failure)
                         Result.success()
                     }

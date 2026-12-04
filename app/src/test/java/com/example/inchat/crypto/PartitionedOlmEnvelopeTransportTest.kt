@@ -137,6 +137,34 @@ class PartitionedOlmEnvelopeTransportTest {
     }
 
     @Test
+    fun inboxStillProcessesCloudflareItemsWhenFirebaseReadFails() = runBlocking {
+        val transport = PartitionedOlmEnvelopeTransport(
+            firebase = RecordingRelay(inboxFailure = IllegalStateException("Firebase unavailable")),
+            cloudflare = RecordingRelay(inbox = listOf(directInbox("cloudflare-online"))),
+            cloudflareDirectEnabled = true,
+        )
+
+        val items = transport.readMyDeviceInbox("recipient-device")
+
+        assertEquals(listOf("cloudflare-online"), items.map { it.deliveryId })
+        assertEquals(OlmRelayOrigin.CLOUDFLARE, items.single().relayOrigin)
+    }
+
+    @Test
+    fun acknowledgementsStillProcessCloudflareItemsWhenFirebaseReadFails() = runBlocking {
+        val transport = PartitionedOlmEnvelopeTransport(
+            firebase = RecordingRelay(ackFailure = IllegalStateException("Firebase unavailable")),
+            cloudflare = RecordingRelay(acks = listOf(deliveryAck("cloudflare-ack"))),
+            cloudflareDirectEnabled = true,
+        )
+
+        val acknowledgements = transport.readMyDeliveryAcknowledgements("sender-device")
+
+        assertEquals(listOf("cloudflare-ack"), acknowledgements.map { it.deliveryId })
+        assertEquals(OlmRelayOrigin.CLOUDFLARE, acknowledgements.single().relayOrigin)
+    }
+
+    @Test
     fun cloudflareGroupMailboxRejectsUnexpectedDirectDelivery() = runBlocking {
         val transport = PartitionedOlmEnvelopeTransport(
             firebase = RecordingRelay(),
@@ -373,6 +401,8 @@ class PartitionedOlmEnvelopeTransportTest {
         var acks: List<OlmDeliveryAcknowledgement> = emptyList(),
         private val beforeInboxRead: suspend () -> Unit = {},
         private val beforeAckRead: suspend () -> Unit = {},
+        private val inboxFailure: Exception? = null,
+        private val ackFailure: Exception? = null,
     ) : OlmEnvelopeRelayTransport {
         val uploads = mutableListOf<QueuedOlmDeviceDelivery>()
         val acknowledgementsCreated = mutableListOf<String>()
@@ -392,6 +422,7 @@ class PartitionedOlmEnvelopeTransportTest {
         override suspend fun readMyDeviceInbox(deviceId: String): List<FirebaseOlmInboxItem> {
             inboxReads++
             beforeInboxRead()
+            inboxFailure?.let { throw it }
             return inbox
         }
 
@@ -408,6 +439,7 @@ class PartitionedOlmEnvelopeTransportTest {
         ): List<OlmDeliveryAcknowledgement> {
             ackReads++
             beforeAckRead()
+            ackFailure?.let { throw it }
             return acks
         }
 
