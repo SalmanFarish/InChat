@@ -348,10 +348,11 @@ test("internal delivery lookup returns routing metadata without ciphertext", asy
   assert.equal(Object.prototype.hasOwnProperty.call(payload.delivery, "envelope"), false);
 });
 
-test("ACK is stored in the sender mailbox before recipient ciphertext is removed", async () => {
+test("ACK commits the sender receipt before atomically clearing recipient ciphertext", async () => {
   const state = workerFixture();
   assert.equal((await state.dispatch("/v1/olm/mailbox/enqueue", "POST", apiEnqueueBody())).status, 200);
 
+  const recipientMailbox = state.namespace.get(state.namespace.idFromName("bob:bob-device"));
   const acknowledge = await state.dispatch(
     "/v1/olm/mailbox/acknowledge?deviceId=bob-device",
     "POST",
@@ -360,10 +361,6 @@ test("ACK is stored in the sender mailbox before recipient ciphertext is removed
   );
   assert.equal(acknowledge.status, 200);
   assert.equal((await json(acknowledge)).acknowledged, true);
-
-  const recipientMailbox = state.namespace.get(state.namespace.idFromName("bob:bob-device"));
-  const staged = await json(await recipientMailbox.fetch(req("/inbox")));
-  assert.equal(staged.items.length, 1);
 
   const senderAcks = await state.dispatch(
     "/v1/olm/mailbox/acks?deviceId=alice-device",
@@ -374,6 +371,18 @@ test("ACK is stored in the sender mailbox before recipient ciphertext is removed
   assert.equal(senderAcks.status, 200);
   assert.equal((await json(senderAcks)).items[0].deliveryId, deliveryId);
 
+  const stored = recipientMailbox.object.sql.exec(
+    "SELECT status,envelope,byte_size FROM deliveries WHERE delivery_id = ?",
+    deliveryId,
+  ).toArray()[0];
+  assert.equal(stored.status, "acked");
+  assert.equal(stored.envelope, null);
+  assert.equal(stored.byte_size, 0);
+  const inboxAfterAck = await json(await recipientMailbox.fetch(req("/inbox")));
+  assert.equal(inboxAfterAck.items.length, 0);
+
+  // Existing follow-up DELETE remains idempotent for app versions already
+  // making the second request.
   const removed = await state.dispatch(
     "/v1/olm/mailbox/inbox/" + deliveryId + "?deviceId=bob-device",
     "DELETE",
@@ -381,9 +390,6 @@ test("ACK is stored in the sender mailbox before recipient ciphertext is removed
     "bob",
   );
   assert.equal(removed.status, 204);
-  const inboxAfterRemoval = await json(await recipientMailbox.fetch(req("/inbox")));
-  assert.equal(inboxAfterRemoval.items.length, 0);
-
   const removedAck = await state.dispatch(
     "/v1/olm/mailbox/acks/" + deliveryId + "?deviceId=alice-device",
     "DELETE",
@@ -391,6 +397,34 @@ test("ACK is stored in the sender mailbox before recipient ciphertext is removed
     "alice",
   );
   assert.equal(removedAck.status, 204);
+});
+
+test("sender Durable Object supports exact ACK point lookup", async () => {
+  const state = workerFixture();
+  assert.equal((await state.dispatch("/v1/olm/mailbox/enqueue", "POST", apiEnqueueBody())).status, 200);
+  assert.equal((await state.dispatch(
+    "/v1/olm/mailbox/acknowledge?deviceId=bob-device",
+    "POST",
+    { deliveryId },
+    "bob",
+  )).status, 200);
+
+  const senderMailbox = state.namespace.get(state.namespace.idFromName("alice:alice-device"));
+  const lookup = await senderMailbox.fetch(req("/ack/" + deliveryId));
+  assert.equal(lookup.status, 200);
+  const payload = await json(lookup);
+  assert.deepEqual(payload.acknowledgement, {
+    deliveryId,
+    messageId: "message-1",
+    senderUid: "alice",
+    senderDeviceId: "alice-device",
+    recipientUid: "bob",
+    recipientDeviceId: "bob-device",
+    acknowledgedAt: payload.acknowledgement.acknowledgedAt,
+  });
+
+  const otherDevice = state.namespace.get(state.namespace.idFromName("alice:alice-companion"));
+  assert.equal((await otherDevice.fetch(req("/ack/" + deliveryId))).status, 404);
 });
 
 test("mailbox pagination uses bounded stable cursors", async () => {
@@ -429,17 +463,27 @@ test("per-device queue cap rejects new ciphertext without evicting existing deli
   assert.equal(rejected.status, 503);
   assert.equal((await json(rejected)).retryable, true);
 
-  // ACK does not free storage until the recipient's separate DELETE commits.
-  mailbox.object.ctx.storage.sql.exec(
-    "UPDATE deliveries SET status = 'acknowledged' WHERE status = 'pending'",
-  );
-  const acknowledgedOverflow = directDelivery({
+  // A durable sender ACK immediately releases pending queue capacity.
+  const firstDeliveryId = "1".padStart(64, "0");
+  const acknowledged = await mailbox.fetch(req("/acknowledge", "POST", {
+    deliveryId: firstDeliveryId,
+    acceptedAt: Date.now(),
+    retentionMillis: RETENTION,
+  }));
+  assert.equal(acknowledged.status, 200);
+  const acknowledgedRow = mailbox.object.sql.exec(
+    "SELECT status,envelope,byte_size FROM deliveries WHERE delivery_id = ?",
+    firstDeliveryId,
+  ).toArray()[0];
+  assert.equal(acknowledgedRow.status, "acked");
+  assert.equal(acknowledgedRow.envelope, null);
+  assert.equal(acknowledgedRow.byte_size, 0);
+
+  const acceptedAfterAck = directDelivery({
     deliveryId: "e".repeat(64),
-    messageId: "acknowledged-overflow-message",
+    messageId: "message-after-ack",
   });
-  const stillFull = await mailbox.fetch(req("/enqueue", "POST", acknowledgedOverflow));
-  assert.equal(stillFull.status, 503);
-  assert.equal((await json(stillFull)).retryable, true);
+  assert.equal((await mailbox.fetch(req("/enqueue", "POST", acceptedAfterAck))).status, 200);
   assert.equal((await json(await mailbox.fetch(req("/inbox?limit=50")))).items.length, 50);
 });
 
@@ -459,26 +503,43 @@ test("acknowledged deliveries keep expiry scheduled and can restore a lost sende
     assert.equal((await recipient.fetch(req("/acknowledge", "POST", ackBody))).status, 200);
     assert.equal((await json(await sender.fetch(req("/acks")))).items.length, 1);
 
-    // Simulate a sender consuming its ACK before the recipient's separate
-    // inbox-delete request succeeds. A repeated recipient ACK recreates it.
+    const ackedRow = recipient.object.sql.exec(
+      "SELECT status,envelope,byte_size,cleanup_at FROM deliveries WHERE delivery_id = ?",
+      deliveryId,
+    ).toArray()[0];
+    assert.equal(ackedRow.status, "acked");
+    assert.equal(ackedRow.envelope, null);
+    assert.equal(ackedRow.byte_size, 0);
+    assert.equal(ackedRow.cleanup_at, originalExpiry);
+
+    // Simulate the sender removing its ACK but crashing before its Room
+    // receipt is committed. Retrying the same immutable enqueue re-stages
+    // ciphertext, allowing receiver-ledger deduplication and a fresh ACK.
     assert.equal((await sender.fetch(req("/acks/" + deliveryId, "DELETE"))).status, 204);
-    assert.equal((await recipient.fetch(req("/acknowledge", "POST", ackBody))).status, 200);
+    assert.equal((await recipient.fetch(req("/enqueue", "POST", directDelivery()))).status, 200);
+    const replayed = recipient.object.sql.exec(
+      "SELECT status,envelope FROM deliveries WHERE delivery_id = ?",
+      deliveryId,
+    ).toArray()[0];
+    assert.equal(replayed.status, "pending");
+    assert.equal(replayed.envelope, envelope);
+
+    const replayAck = await recipient.fetch(req("/acknowledge", "POST", ackBody));
+    assert.equal(replayAck.status, 200);
     assert.equal((await json(await sender.fetch(req("/acks")))).items.length, 1);
 
-    // The acknowledged recipient row still owns its expiry even when the
-    // alarm is recalculated after a restart or another mailbox operation.
     await recipient.object.ctx.storage.deleteAlarm();
     await recipient.object.scheduleNextAlarm();
     assert.equal(await recipient.object.ctx.storage.getAlarm(), originalExpiry);
 
     fakeNow += RETENTION + 1;
     await recipient.object.alarm();
-    const row = recipient.object.sql.exec(
+    const expired = recipient.object.sql.exec(
       "SELECT status,envelope FROM deliveries WHERE delivery_id = ?",
       deliveryId,
     ).toArray()[0];
-    assert.equal(row.status, "expired");
-    assert.equal(row.envelope, null);
+    assert.equal(expired.status, "expired");
+    assert.equal(expired.envelope, null);
   } finally {
     Date.now = originalNow;
   }

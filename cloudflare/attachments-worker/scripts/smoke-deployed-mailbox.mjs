@@ -300,6 +300,12 @@ export async function runMailboxRoundTrip(config, fetchImpl = fetch) {
     assert(firstAck?.acknowledged === true,
       "Recipient acknowledgement was not accepted.");
 
+    const inboxAfterAck = await listMailboxItems(
+      baseUrl, recipient, "/v1/olm/mailbox/inbox", recipientDeviceId, fetchImpl,
+    );
+    assert(!inboxAfterAck.some((item) => item?.deliveryId === deliveryId),
+      "Recipient ciphertext remained after its sender ACK was committed.");
+
     const stagedAcks = await listMailboxItems(
       baseUrl, sender, "/v1/olm/mailbox/acks", senderDeviceId, fetchImpl,
     );
@@ -407,7 +413,7 @@ export async function runMailboxRoundTrip(config, fetchImpl = fetch) {
         "Authenticated ciphertext enqueue",
         "Exact duplicate retry and stable expiry",
         "Recipient inbox retrieval and envelope integrity",
-        "Sender ACK persisted before recipient ciphertext deletion",
+        "Sender ACK persisted and recipient ciphertext cleared atomically",
         "Lost-ACK recovery and ciphertext re-staging",
         "Final recipient and sender mailbox cleanup",
       ],

@@ -44,6 +44,69 @@ export async function readOlmMailboxDeliveryMetadata(
   return payload.delivery;
 }
 
+/**
+ * Read one ACK from the sender-device Durable Object. A missing binding or
+ * record returns null so legacy RTDB deliveries continue during migration.
+ */
+export async function readOlmMailboxAcknowledgement(
+  env,
+  senderUid,
+  senderDeviceId,
+  deliveryId,
+) {
+  if (!UID_PATTERN.test(senderUid || "") ||
+      !DEVICE_PATTERN.test(senderDeviceId || "") ||
+      !DELIVERY_PATTERN.test(deliveryId || "")) {
+    throw new TypeError("Encrypted mailbox acknowledgement lookup identity is invalid.");
+  }
+  const namespace = env?.OLM_MAILBOX;
+  if (!namespace ||
+      typeof namespace.idFromName !== "function" ||
+      typeof namespace.get !== "function") {
+    return null;
+  }
+  const stub = namespace.get(namespace.idFromName(senderUid + ":" + senderDeviceId));
+  if (!stub || typeof stub.fetch !== "function") {
+    throw new Error("Encrypted mailbox acknowledgement lookup is unavailable.");
+  }
+  const response = await stub.fetch(new Request(
+    "https://olm-mailbox.internal/ack/" + deliveryId.toLowerCase(),
+  ));
+  if (response.status === 404 || response.status === 410) return null;
+  if (!response.ok) {
+    throw new Error("Could not read encrypted mailbox acknowledgement (" + response.status + ").");
+  }
+  const payload = await response.json();
+  const acknowledgement = payload?.acknowledgement;
+  if (!acknowledgement || typeof acknowledgement !== "object" ||
+      Array.isArray(acknowledgement)) {
+    throw new Error("Encrypted mailbox acknowledgement response is malformed.");
+  }
+  const expectedFields = [
+    "acknowledgedAt", "deliveryId", "messageId", "recipientDeviceId",
+    "recipientUid", "senderDeviceId", "senderUid",
+  ].sort();
+  const actualFields = Object.keys(acknowledgement).sort();
+  if (actualFields.length !== expectedFields.length ||
+      actualFields.some((field, index) => field !== expectedFields[index]) ||
+      acknowledgement.deliveryId !== deliveryId.toLowerCase() ||
+      acknowledgement.senderUid !== senderUid ||
+      acknowledgement.senderDeviceId !== senderDeviceId ||
+      !UID_PATTERN.test(acknowledgement.recipientUid || "") ||
+      !DEVICE_PATTERN.test(acknowledgement.recipientDeviceId || "") ||
+      !MESSAGE_PATTERN.test(acknowledgement.messageId || "") ||
+      !Number.isSafeInteger(acknowledgement.acknowledgedAt) ||
+      acknowledgement.acknowledgedAt < 0) {
+    throw new Error("Encrypted mailbox acknowledgement identity is invalid.");
+  }
+  return {
+    recipientUid: acknowledgement.recipientUid,
+    recipientDeviceId: acknowledgement.recipientDeviceId,
+    messageId: acknowledgement.messageId,
+    acknowledgedAt: acknowledgement.acknowledgedAt,
+  };
+}
+
 /** Compare Worker-owned mailbox identity with a notification/preview request. */
 export function isValidOlmMailboxDeliveryMetadata(record, expected, now = Date.now()) {
   if (!record || typeof record !== "object" || Array.isArray(record) ||

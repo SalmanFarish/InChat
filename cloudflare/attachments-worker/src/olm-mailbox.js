@@ -634,6 +634,10 @@ export class OlmDeviceMailboxDurableObject {
       if (request.method === "GET" && deliveryLookup) {
         return await this.readDeliveryMetadata(deliveryLookup[1].toLowerCase());
       }
+      const acknowledgementLookup = url.pathname.match(/^\/ack\/([A-Fa-f0-9]{64})$/);
+      if (request.method === "GET" && acknowledgementLookup) {
+        return await this.readAcknowledgementMetadata(acknowledgementLookup[1].toLowerCase());
+      }
       if (request.method === "POST" && url.pathname === "/acknowledge") {
         return await this.acknowledge(request);
       }
@@ -957,7 +961,8 @@ export class OlmDeviceMailboxDurableObject {
     if (delivery.status === "expired" || delivery.expires_at <= Date.now()) {
       return failure(410, "Mailbox delivery has expired.");
     }
-    const alreadyAcknowledged = delivery.status === "acknowledged";
+    const alreadyAcknowledged =
+      delivery.status === "acknowledged" || delivery.status === "acked";
     if (delivery.status !== "pending" && !alreadyAcknowledged) {
       return failure(409, "Mailbox delivery is not acknowledgeable.");
     }
@@ -997,15 +1002,22 @@ export class OlmDeviceMailboxDurableObject {
       return failure(503, "Sender acknowledgement could not be stored; retry safely.", true);
     }
 
-    if (!alreadyAcknowledged) {
+    if (delivery.status !== "acked") {
+      // The sender ACK is durable in the sender-device mailbox. Clear the
+      // recipient ciphertext in the same local transaction so a client crash
+      // cannot leave already-delivered content occupying pending queue space.
       this.ctx.storage.transactionSync(() => {
         this.sql.exec(
-          "UPDATE deliveries SET status = 'acknowledged' " +
-          "WHERE delivery_id = ? AND status = 'pending'",
+          "UPDATE deliveries SET status = 'acked', envelope = NULL, byte_size = 0, cleanup_at = ? " +
+          "WHERE delivery_id = ? AND status IN ('pending','acknowledged')",
+          acknowledgement.acknowledgedAt + retention,
           deliveryId,
         );
       });
     }
+    // Recompute on duplicate ACKs too, covering a crash after the SQL commit
+    // but before the first alarm update.
+    await this.scheduleNextAlarm();
     return jsonResponse({ acknowledged: true, duplicate: alreadyAcknowledged });
   }
 
@@ -1139,6 +1151,29 @@ export class OlmDeviceMailboxDurableObject {
         acknowledgedAt: row.acknowledged_at,
       })),
       nextCursor: hasMore && page.length ? String(page[page.length - 1].seq) : null,
+    });
+  }
+
+  async readAcknowledgementMetadata(deliveryId) {
+    const row = this.sql.exec(
+      "SELECT delivery_id,message_id,sender_uid,sender_device_id,recipient_uid,recipient_device_id,acknowledged_at " +
+      "FROM acknowledgements WHERE delivery_id = ? AND sender_uid = ? AND sender_device_id = ? AND expires_at > ?",
+      deliveryId,
+      this.identity.uid,
+      this.identity.deviceId,
+      Date.now(),
+    ).toArray()[0];
+    if (!row) return failure(404, "Mailbox acknowledgement was not found.");
+    return jsonResponse({
+      acknowledgement: {
+        deliveryId: row.delivery_id,
+        messageId: row.message_id,
+        senderUid: row.sender_uid,
+        senderDeviceId: row.sender_device_id,
+        recipientUid: row.recipient_uid,
+        recipientDeviceId: row.recipient_device_id,
+        acknowledgedAt: row.acknowledged_at,
+      },
     });
   }
 

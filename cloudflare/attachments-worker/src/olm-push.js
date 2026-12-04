@@ -1,6 +1,7 @@
 import { loadChatMetadata } from "./chat-metadata.js";
 import {
   isValidOlmMailboxDeliveryMetadata,
+  readOlmMailboxAcknowledgement,
   readOlmMailboxDeliveryMetadata,
 } from "./olm-mailbox-access.js";
 
@@ -716,7 +717,8 @@ function validateAcknowledgementRequest(body, authenticatedUid) {
 
 /**
  * Sends a metadata-only wake-up to the sender after the recipient has durably
- * written an exact relay acknowledgement. Firebase remains the source of truth;
+ * written an exact relay acknowledgement. The sender-device Durable Object
+ * is the primary ACK source; Firebase is consulted only for legacy deliveries.
  * FCM only asks the sender device to process its existing Room outbox.
  */
 export async function processEncryptedOlmAcknowledgementPush({
@@ -748,14 +750,22 @@ export async function processEncryptedOlmAcknowledgementPush({
     return result(503, { error: "Firebase Admin credentials are unavailable." });
   }
 
-  const acknowledgementPath =
-    "olmDeliveryAcks/" + input.senderUid + "/" +
-    input.senderDeviceId + "/" + input.deliveryId;
-  const acknowledgement = await adminDatabaseRequest(
+  let acknowledgement = await readOlmMailboxAcknowledgement(
     env,
-    adminAccessToken,
-    acknowledgementPath,
+    input.senderUid,
+    input.senderDeviceId,
+    input.deliveryId,
   );
+  if (!acknowledgement) {
+    const acknowledgementPath =
+      "olmDeliveryAcks/" + input.senderUid + "/" +
+      input.senderDeviceId + "/" + input.deliveryId;
+    acknowledgement = await adminDatabaseRequest(
+      env,
+      adminAccessToken,
+      acknowledgementPath,
+    );
+  }
   const acknowledgementFields = [
     "acknowledgedAt",
     "messageId",

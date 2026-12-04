@@ -14,6 +14,7 @@ const baseRequest = {
 function fixture({
   token = "sender-fcm-token",
   acknowledgement,
+  mailboxAcknowledgement,
   fcmError,
   fcmResult,
 } = {}) {
@@ -38,6 +39,23 @@ function fixture({
   const versions = new Map();
   const sentMessages = [];
   const env = { FIREBASE_DATABASE_URL: "https://demo-inchat.firebaseio.com" };
+  if (mailboxAcknowledgement !== undefined) {
+    env.OLM_MAILBOX = {
+      idFromName: (name) => name,
+      get: (name) => ({
+        fetch: async (request) => {
+          assert.equal(name, "alice:alice-device");
+          if (new URL(request.url).pathname !== "/ack/" + deliveryId ||
+              mailboxAcknowledgement === null) {
+            return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+          }
+          return new Response(JSON.stringify({
+            acknowledgement: mailboxAcknowledgement,
+          }), { status: 200, headers: { "Content-Type": "application/json" } });
+        },
+      }),
+    };
+  }
   const adminDatabaseRequest = async (_env, accessToken, path) => {
     assert.equal(accessToken, "admin-access-token");
     return structuredClone(database.get(path) ?? null);
@@ -96,6 +114,47 @@ test("sends an exact metadata-only acknowledgement wake-up to the sender device"
     state.database.get("olmAckPushDispatch/alice/alice-device/" + deliveryId).status,
     "sent",
   );
+});
+
+test("uses sender Durable Object ACK before consulting legacy Firebase ACK storage", async () => {
+  const state = fixture({
+    mailboxAcknowledgement: {
+      deliveryId,
+      messageId: "message-123",
+      senderUid: "alice",
+      senderDeviceId: "alice-device",
+      recipientUid: "bob",
+      recipientDeviceId: "bob-device",
+      acknowledgedAt: 1000,
+    },
+  });
+  state.database.delete("olmDeliveryAcks/alice/alice-device/" + deliveryId);
+
+  const response = await state.dispatch();
+
+  assert.equal(response.status, 200);
+  assert.equal(response.payload.notificationSent, true);
+  assert.equal(state.sentMessages.length, 1);
+});
+
+test("rejects sender mailbox ACK belonging to another recipient device", async () => {
+  const state = fixture({
+    mailboxAcknowledgement: {
+      deliveryId,
+      messageId: "message-123",
+      senderUid: "alice",
+      senderDeviceId: "alice-device",
+      recipientUid: "bob",
+      recipientDeviceId: "wrong-device",
+      acknowledgedAt: 1000,
+    },
+  });
+  state.database.delete("olmDeliveryAcks/alice/alice-device/" + deliveryId);
+
+  const response = await state.dispatch();
+
+  assert.equal(response.status, 409);
+  assert.equal(state.sentMessages.length, 0);
 });
 
 test("an exact acknowledgement retry does not send a duplicate wake-up", async () => {
