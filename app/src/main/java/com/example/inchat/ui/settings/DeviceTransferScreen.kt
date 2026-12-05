@@ -177,7 +177,7 @@ fun DeviceTransferScreen(
 
     fun scanQr(): String {
         val value = scannedCode.trim()
-        require(value.isNotEmpty()) { "Paste the pairing code from the other phone first" }
+        require(value.isNotEmpty()) { "Enter the pairing code from your other phone." }
         require(value.length <= 4096) { "Pairing code is too large" }
         return value
     }
@@ -207,7 +207,7 @@ fun DeviceTransferScreen(
         mode == TransferMode.DESTINATION_IMPORTED
 
     BackHandler(enabled = pairingSessionMustStayOpen) {
-        error = "Keep this screen open until pairing and transfer are complete. Use Cancel pairing only before confirming the destination."
+        error = "Keep this screen open until the transfer is complete. Cancel only before you confirm the new phone."
     }
 
     fun resetFlow() {
@@ -235,7 +235,7 @@ fun DeviceTransferScreen(
             TopAppBar(
                 title = {
                     Text(
-                        "Transfer device identity",
+                        "Transfer to a new phone",
                         fontSize = 19.sp,
                         fontWeight = FontWeight.Medium,
                     )
@@ -268,12 +268,12 @@ fun DeviceTransferScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
-                "Move this InChat identity to another phone",
+                "Transfer your InChat identity to a new phone.",
                 style = MaterialTheme.typography.headlineSmall,
                 color = MaterialTheme.colorScheme.onBackground,
             )
             Text(
-                "Both phones must be signed in to the same InChat account and have an internet connection. Keep both phones unlocked and nearby until the transfer finishes.",
+                "Both phones must be signed in to the same InChat account and connected to the internet. Keep them unlocked and nearby until the transfer is complete.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -282,27 +282,27 @@ fun DeviceTransferScreen(
                 TransferMode.CHOOSE -> {
                     ActionCard(
                         title = "This is the old phone",
-                        description = "Share a temporary pairing code and securely send this phone's encrypted identity to the new phone.",
+                        description = "Create a temporary code to move this phone's secure InChat identity to your new phone.",
                         buttonText = "Transfer from this phone",
                         enabled = !busy,
                         onClick = { mode = TransferMode.SOURCE_START },
                     )
                     ActionCard(
                         title = "This is the new phone",
-                        description = "Paste the old phone's pairing code, compare the safety code, and receive the identity.",
+                        description = "Enter the code from your old phone. Check that the safety codes match before you continue.",
                         buttonText = "Receive on this phone",
                         enabled = !busy,
                         onClick = { mode = TransferMode.DESTINATION_START },
                     )
                     InfoCard(
-                        "The old phone's identity is retired only after the new phone imports it, publishes the destination identity, and returns a valid signed acknowledgement. Do not uninstall or clear either phone while transferring.",
+                        "Your old phone will keep its identity until your new phone receives it and confirms the transfer. Do not uninstall InChat or erase data from either phone during the transfer.",
                     )
                 }
 
                 TransferMode.SOURCE_START -> {
                     Text("Start on the old phone", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        "The source identity must be published in your account's device directory before it can be transferred.",
+                        "Your current phone must be listed in your account before you can transfer its identity.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Button(
@@ -384,7 +384,7 @@ fun DeviceTransferScreen(
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text("Verify response code from new phone")
+                        Text("Check the response code from your new phone")
                     }
                 }
 
@@ -395,7 +395,7 @@ fun DeviceTransferScreen(
                         "The new phone must display exactly the same six-digit code. If the codes differ, cancel and start again. Never approve a mismatch.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
-                    CodeInputField(scannedCode, { scannedCode = it }, "Paste final confirmation code from new phone")
+                    CodeInputField(scannedCode, { scannedCode = it }, "Enter the final confirmation code from your new phone")
                     Button(
                         onClick = {
                             runTask {
@@ -425,14 +425,14 @@ fun DeviceTransferScreen(
                                     )
                                 }
                                 mode = TransferMode.SOURCE_WAITING
-                                notice = "Encrypted identity uploaded. The old phone remains locked until the new phone acknowledges the transfer."
+                                notice = "Your secure identity has been sent. Your old phone will stay locked until your new phone confirms the transfer."
                             }
                         },
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        else Text("Codes match · verify final confirmation")
+                        else Text("Codes match · check the final code")
                     }
                     OutlinedButton(
                         onClick = { resetFlow() },
@@ -444,10 +444,10 @@ fun DeviceTransferScreen(
                 TransferMode.SOURCE_WAITING -> {
                     StepLabel("3 of 4 · Waiting for the new phone")
                     InfoCard(
-                        "The encrypted transfer is uploaded. On the new phone, choose Receive identity, import it, and publish the signed acknowledgement. This phone will not retire its identity until that acknowledgement is verified.",
+                        "Your secure identity has been sent. On your new phone, choose Receive identity and follow the steps to confirm the transfer. Your old phone will keep its identity until that confirmation is verified.",
                     )
                     Text(
-                        "Destination device: " + targetDeviceId.orEmpty(),
+                        "New phone: " + targetDeviceId.orEmpty(),
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -468,15 +468,15 @@ fun DeviceTransferScreen(
                                         )
                                     }
                                     resetFlow()
-                                    notice = "The incomplete upload was removed. Start a fresh QR pairing."
+                                    notice = "The incomplete transfer was removed. Start the pairing process again."
                                 } else {
-                                    notice = "A complete relay payload exists or could not be safely removed. Keep this phone unchanged and continue on the destination."
+                                    notice = "The transfer may already be complete or may not be safe to remove. Do not change this phone. Continue on your new phone."
                                 }
                             }
                         },
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
-                    ) { Text("Restart only if upload did not complete") }
+                    ) { Text("Start again if the transfer did not finish") }
                     Button(
                         onClick = {
                             runTask {
@@ -490,9 +490,9 @@ fun DeviceTransferScreen(
                                 if (completed) {
                                     sourceProtocol.clearEphemeralSession(requireNotNull(transactionId))
                                     mode = TransferMode.SOURCE_DONE
-                                    notice = "The new phone acknowledged the transfer. This phone's old identity has been retired."
+                                    notice = "Your new phone confirmed the transfer. The old identity on this phone has been turned off."
                                 } else {
-                                    notice = "No acknowledgement yet. Keep both phones connected and check again after the new phone publishes it."
+                                    notice = "Your new phone has not confirmed the transfer yet. Keep both phones connected and check again."
                                 }
                             }
                         },
@@ -500,7 +500,7 @@ fun DeviceTransferScreen(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        else Text("Check destination acknowledgement")
+                        else Text("Check transfer confirmation")
                     }
                 }
 
@@ -517,13 +517,13 @@ fun DeviceTransferScreen(
                 TransferMode.DESTINATION_START -> {
                     Text("Start on the new phone", style = MaterialTheme.typography.titleLarge)
                     Text(
-                        "Paste the pairing code copied from the old phone. The request expires after two minutes, so keep both screens ready.",
+                        "Enter the code from your old phone. The code expires in two minutes, so keep both screens ready.",
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     CodeInputField(
                         scannedCode,
                         { scannedCode = it },
-                        "Paste pairing code from old phone",
+                        "Enter pairing code from old phone",
                     )
                     Button(
                         onClick = {
@@ -695,7 +695,7 @@ fun DeviceTransferScreen(
                 ) {
                     CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.size(10.dp))
-                    Text("Working securely…", style = MaterialTheme.typography.bodySmall)
+                    Text("Securing your transfer…", style = MaterialTheme.typography.bodySmall)
                 }
             }
             error?.let {

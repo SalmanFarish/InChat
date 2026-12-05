@@ -277,7 +277,7 @@ fun GroupInfoScreen(
     if (showLeaveDialog) {
         InChatActionDialog(
             title = "Leave group?",
-            description = "You will no longer receive messages from this group.",
+            description = "You will stop receiving messages from this group.",
             titleIcon = Icons.Filled.ExitToApp,
             confirmLabel = "Leave",
             confirmIcon = Icons.Filled.ExitToApp,
@@ -316,7 +316,7 @@ fun GroupInfoScreen(
         if (canManageTarget) {
             InChatActionDialog(
                 title = "@" + target.username,
-                description = "Choose a member action.",
+                description = "Choose an action for this member.",
                 titleIcon = Icons.Filled.Edit,
                 confirmLabel = if (targetRole == "admin") "Remove admin" else "Make admin",
                 confirmIcon = Icons.Filled.Edit,
@@ -590,7 +590,7 @@ private fun GroupInfoContent(
             item {
                 GroupInfoActionRow(
                     title = "Rename group",
-                    subtitle = "Change the name for everyone",
+                    subtitle = "Change the group name for everyone",
                     icon = Icons.Default.Edit,
                     onClick = onRenameGroupClick
                 )
@@ -601,7 +601,7 @@ private fun GroupInfoContent(
             item {
                 GroupInfoActionRow(
                     title = "Leave group",
-                    subtitle = "Remove yourself from this group",
+                    subtitle = "Leave this group",
                     icon = Icons.Default.ExitToApp,
                     onClick = onLeaveGroupClick
                 )
