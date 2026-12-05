@@ -122,14 +122,14 @@ fun ChatInfoScreen(
                         otherUserId = otherUserId,
                         otherUsername = otherUserNickname
                     ) { success, error ->
-                        actionMessage = if (success) "User blocked" else error ?: "Could not block user"
+                        actionMessage = if (success) "User blocked" else error ?: "We could not block this person. Please try again."
                     }
 
                     BlockState.I_BLOCKED_THEM -> chatViewModel.unblockUser(
                         currentUserId = currentUserId,
                         otherUserId = otherUserId
                     ) { success, error ->
-                        actionMessage = if (success) "User unblocked" else error ?: "Could not unblock user"
+                        actionMessage = if (success) "User unblocked" else error ?: "We could not unblock this person. Please try again."
                     }
 
                     BlockState.THEY_BLOCKED_ME -> Unit
@@ -143,7 +143,7 @@ fun ChatInfoScreen(
     if (showReportDialog) {
         InChatActionDialog(
             title = "Report $otherUserNickname",
-            description = "Choose the reason that best describes the issue.",
+            description = "Choose a reason for this report.",
             titleIcon = Icons.Outlined.Flag,
             confirmLabel = "Submit report",
             confirmIcon = Icons.Outlined.Flag,
@@ -157,7 +157,7 @@ fun ChatInfoScreen(
                     actionMessage = if (success) {
                         "Report submitted"
                     } else {
-                        error ?: "Could not submit report"
+                        error ?: "We could not submit your report. Please try again."
                     }
                 }
                 reportReason = ""
@@ -297,11 +297,11 @@ fun ChatInfoScreen(
                     }
                     val blockSubtitle = when (blockState) {
                         BlockState.NONE ->
-                            "Stop messages and activity from this person"
+                            "Stop this person from messaging you or seeing your activity."
                         BlockState.I_BLOCKED_THEM ->
                             "Allow messages from this person again"
                         BlockState.THEY_BLOCKED_ME ->
-                            "You can't change another person's block settings"
+                            "You cannot change another person's block settings."
                     }
 
                     ChatInfoActionRow(

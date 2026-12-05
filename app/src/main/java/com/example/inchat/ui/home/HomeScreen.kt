@@ -7,9 +7,11 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.activity.compose.BackHandler
@@ -19,6 +21,9 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
@@ -78,6 +83,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.Modifier
@@ -89,6 +96,7 @@ import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.zIndex
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.window.Popup
@@ -190,6 +198,12 @@ fun HomeScreen(
 
     var selectedConversation by remember {
         mutableStateOf<Conversation?>(null)
+    }
+
+    // Shared across inbox rows so one pressed conversation can focus while
+    // every surrounding row animates into the softened background state.
+    var pressedConversationId by remember {
+        mutableStateOf<String?>(null)
     }
 
     var pendingDeleteConversation by remember {
@@ -395,7 +409,7 @@ fun HomeScreen(
         val selectedCount = selectedConversations.size
         InChatActionDialog(
             title = if (selectedCount == 1) "Delete this chat?" else "Delete $selectedCount chats?",
-            description = "Selected chats will be removed from your inbox. For group chats, this also removes your membership.",
+            description = "The selected chats will be removed from your inbox. You will also leave any selected groups.",
             confirmLabel = "Delete",
             confirmIcon = Icons.Outlined.DeleteOutline,
             confirmDestructive = true,
@@ -410,7 +424,7 @@ fun HomeScreen(
                         chatType = conversation.chatType
                     ) { success, error ->
                         if (!success) {
-                            actionMessage = error ?: "Could not delete a selected chat."
+                            actionMessage = error ?: "We could not delete one of the selected chats. Please try again."
                         }
                     }
                 }
@@ -565,6 +579,14 @@ fun HomeScreen(
                             isSelectionMode = homeSelectionMode,
                             isSelected = conversation.chatId in selectedChatIds,
                             isContextMenuOpen = selectedConversation != null && !homeSelectionMode,
+                            pressedConversationId = pressedConversationId,
+                            onPressedChange = { chatId, isPressed ->
+                                if (isPressed) {
+                                    if (!homeSelectionMode) pressedConversationId = chatId
+                                } else if (pressedConversationId == chatId) {
+                                    pressedConversationId = null
+                                }
+                            },
                             onSelectChat = {
                                 selectedConversation = null
                                 pendingDeleteConversation = null
@@ -601,7 +623,7 @@ fun HomeScreen(
                                 ) { success, error ->
                                     selectedConversation = null
                                     if (!success) {
-                                        actionMessage = error ?: "Could not update favorites."
+                                        actionMessage = error ?: "We could not update favorites. Please try again."
                                     }
                                 }
                             },
@@ -613,7 +635,7 @@ fun HomeScreen(
                                 ) { success, error ->
                                     selectedConversation = null
                                     if (!success) {
-                                        actionMessage = error ?: "Could not update the pin."
+                                        actionMessage = error ?: "We could not update the pinned chat. Please try again."
                                     }
                                 }
                             },
@@ -625,7 +647,7 @@ fun HomeScreen(
                                 ) { success, error ->
                                     selectedConversation = null
                                     if (!success) {
-                                        actionMessage = error ?: "Could not update hidden chats."
+                                        actionMessage = error ?: "We could not update hidden chats. Please try again."
                                     }
                                 }
                             },
@@ -639,7 +661,7 @@ fun HomeScreen(
                                     chatId = conversation.chatId,
                                     chatType = conversation.chatType
                                 ) { success, error ->
-                                    if (!success) actionMessage = error ?: "Could not delete chat."
+                                    if (!success) actionMessage = error ?: "We could not delete this chat. Please try again."
                                 }
                             },
                             onDelete = { pendingDeleteConversation = conversation }
@@ -687,6 +709,14 @@ fun HomeScreen(
                                     isSelectionMode = homeSelectionMode,
                                     isSelected = conversation.chatId in selectedChatIds,
                                     isContextMenuOpen = selectedConversation != null && !homeSelectionMode,
+                                    pressedConversationId = pressedConversationId,
+                                    onPressedChange = { chatId, isPressed ->
+                                        if (isPressed) {
+                                            if (!homeSelectionMode) pressedConversationId = chatId
+                                        } else if (pressedConversationId == chatId) {
+                                            pressedConversationId = null
+                                        }
+                                    },
                                     onSelectChat = {
                                         selectedConversation = null
                                         pendingDeleteConversation = null
@@ -723,7 +753,7 @@ fun HomeScreen(
                                 ) { success, error ->
                                     selectedConversation = null
                                     if (!success) {
-                                        actionMessage = error ?: "Could not update favorites."
+                                        actionMessage = error ?: "We could not update favorites. Please try again."
                                     }
                                 }
                             },
@@ -735,7 +765,7 @@ fun HomeScreen(
                                         ) { success, error ->
                                             selectedConversation = null
                                             if (!success) {
-                                                actionMessage = error ?: "Could not update the pin."
+                                                actionMessage = error ?: "We could not update the pinned chat. Please try again."
                                             }
                                         }
                                     },
@@ -747,7 +777,7 @@ fun HomeScreen(
                                         ) { success, error ->
                                             selectedConversation = null
                                             if (!success) {
-                                                actionMessage = error ?: "Could not update hidden chats."
+                                                actionMessage = error ?: "We could not update hidden chats. Please try again."
                                             }
                                         }
                                     },
@@ -761,7 +791,7 @@ fun HomeScreen(
                                             chatId = conversation.chatId,
                                             chatType = conversation.chatType
                                         ) { success, error ->
-                                            if (!success) actionMessage = error ?: "Could not delete chat."
+                                            if (!success) actionMessage = error ?: "We could not delete this chat. Please try again."
                                         }
                                     },
                                     onDelete = { pendingDeleteConversation = conversation }
@@ -807,7 +837,7 @@ fun HomeScreen(
                                     hidden = shouldHide
                                 ) { success, error ->
                                     if (!success) {
-                                        actionMessage = error ?: "Could not update hidden chats."
+                                        actionMessage = error ?: "We could not update hidden chats. Please try again."
                                     }
                                 }
                             }
@@ -825,7 +855,7 @@ fun HomeScreen(
                                     favorite = shouldFavorite
                                 ) { success, error ->
                                     if (!success) {
-                                        actionMessage = error ?: "Could not update favorites."
+                                        actionMessage = error ?: "We could not update favorites. Please try again."
                                     }
                                 }
                             }
@@ -978,95 +1008,112 @@ private fun HomeHeader(
     onSelectAll: () -> Unit,
     onNewChatClick: () -> Unit
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 22.dp, top = 22.dp, end = 20.dp, bottom = 18.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        if (selectionMode) {
-            TextButton(
-                onClick = onCancelSelection,
-                modifier = Modifier.width(76.dp),
-                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 8.dp)
-            ) {
-                Text(
-                    text = "Cancel",
-                    fontSize = 13.sp,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
-
-            Box(
-                modifier = Modifier.weight(1f),
-                contentAlignment = Alignment.Center
-            ) {
-                Text(
-                    text = "$selectedCount Selected",
-                    style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp),
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-            }
-
-            TextButton(
-                onClick = onSelectAll,
-                modifier = Modifier.width(96.dp),
-                contentPadding = PaddingValues(horizontal = 2.dp, vertical = 8.dp)
-            ) {
-                Text(
-                    text = if (allSelected) "Deselect All" else "Select All",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.primary,
-                    maxLines = 1
-                )
-            }
-        } else {
-            Text(
-                text = "Messages",
-                style = MaterialTheme.typography.headlineMedium.copy(
-                    fontSize = 27.sp,
-                    lineHeight = 32.sp
-                ),
-                color = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.weight(1f)
-            )
-
-            Surface(
-                shape = CircleShape,
-                color = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary
-            ) {
-                IconButton(
-                    onClick = onNewChatClick,
-                    modifier = Modifier.size(42.dp)
+    AnimatedContent(
+        targetState = selectionMode,
+        modifier = Modifier.fillMaxWidth(),
+        transitionSpec = {
+            (fadeIn(animationSpec = InChatMotion.effects(185)) +
+                slideInVertically(
+                    initialOffsetY = { height -> height / 8 },
+                    animationSpec = InChatMotion.navigationSpring()
+                )) togetherWith
+                (fadeOut(animationSpec = InChatMotion.effects(125)) +
+                    slideOutVertically(
+                        targetOffsetY = { height -> -height / 10 },
+                        animationSpec = InChatMotion.navigationSpring()
+                    ))
+        },
+        label = "homeHeaderSelectionTransition"
+    ) { showSelectionActions ->
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 22.dp, top = 22.dp, end = 20.dp, bottom = 18.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (showSelectionActions) {
+                TextButton(
+                    onClick = onCancelSelection,
+                    modifier = Modifier.width(76.dp),
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 8.dp)
                 ) {
-                    val plusColor = MaterialTheme.colorScheme.onPrimary
-                    Canvas(modifier = Modifier.size(18.dp)) {
-                        val arm = 6.5.dp.toPx()
-                        val centerX = size.width / 2f
-                        val centerY = size.height / 2f
-                        val stroke = 2.dp.toPx()
-                        drawLine(
-                            color = plusColor,
-                            start = Offset(centerX - arm, centerY),
-                            end = Offset(centerX + arm, centerY),
-                            strokeWidth = stroke,
-                            cap = StrokeCap.Round
-                        )
-                        drawLine(
-                            color = plusColor,
-                            start = Offset(centerX, centerY - arm),
-                            end = Offset(centerX, centerY + arm),
-                            strokeWidth = stroke,
-                            cap = StrokeCap.Round
-                        )
+                    Text(
+                        text = "Cancel",
+                        fontSize = 13.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                Box(
+                    modifier = Modifier.weight(1f),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "$selectedCount Selected",
+                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 16.sp),
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                }
+
+                TextButton(
+                    onClick = onSelectAll,
+                    modifier = Modifier.width(96.dp),
+                    contentPadding = PaddingValues(horizontal = 2.dp, vertical = 8.dp)
+                ) {
+                    Text(
+                        text = if (allSelected) "Deselect All" else "Select All",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1
+                    )
+                }
+            } else {
+                Text(
+                    text = "Messages",
+                    style = MaterialTheme.typography.headlineMedium.copy(
+                        fontSize = 27.sp,
+                        lineHeight = 32.sp
+                    ),
+                    color = MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.weight(1f)
+                )
+
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary
+                ) {
+                    IconButton(
+                        onClick = onNewChatClick,
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        val plusColor = MaterialTheme.colorScheme.onPrimary
+                        Canvas(modifier = Modifier.size(18.dp)) {
+                            val arm = 6.5.dp.toPx()
+                            val centerX = size.width / 2f
+                            val centerY = size.height / 2f
+                            val stroke = 2.dp.toPx()
+                            drawLine(
+                                color = plusColor,
+                                start = Offset(centerX - arm, centerY),
+                                end = Offset(centerX + arm, centerY),
+                                strokeWidth = stroke,
+                                cap = StrokeCap.Round
+                            )
+                            drawLine(
+                                color = plusColor,
+                                start = Offset(centerX, centerY - arm),
+                                end = Offset(centerX, centerY + arm),
+                                strokeWidth = stroke,
+                                cap = StrokeCap.Round
+                            )
+                        }
                     }
                 }
             }
         }
     }
 }
-
 @Composable
 private fun BulkSelectionBar(
     enabled: Boolean,
@@ -1708,19 +1755,19 @@ private fun ConversationActionsPopup(
                     )
                     ConversationActionRow(
                         icon = Icons.Outlined.DeleteOutline,
-                        title = "Delete Chat",
+                        title = "Delete chat",
                         destructive = true,
                         onClick = onConfirmDelete
                     )
                 } else {
                     ConversationActionRow(
                         icon = Icons.Default.Check,
-                        title = "Select Chat",
+                        title = "Select chat",
                         onClick = onSelectChat
                     )
                     ConversationActionRow(
                         icon = if (conversation.isFavorite) Icons.Filled.Star else Icons.Outlined.Star,
-                        title = if (conversation.isFavorite) "Remove from Favorites" else "Add to Favorites",
+                        title = if (conversation.isFavorite) "Remove from favorites" else "Add to favorites",
                         onClick = onToggleFavorite
                     )
                     ConversationActionRow(
@@ -1735,7 +1782,7 @@ private fun ConversationActionsPopup(
                     )
                     ConversationActionRow(
                         icon = Icons.Outlined.DeleteOutline,
-                        title = "Delete Chat",
+                        title = "Delete chat",
                         destructive = true,
                         onClick = onDelete
                     )
@@ -1929,6 +1976,8 @@ private fun ConversationItem(
     onLongClick: () -> Unit,
     showActions: Boolean,
     isContextMenuOpen: Boolean,
+    pressedConversationId: String?,
+    onPressedChange: (String, Boolean) -> Unit,
     onDismissActions: () -> Unit,
     onToggleFavorite: () -> Unit,
     onTogglePin: () -> Unit,
@@ -2002,12 +2051,7 @@ private fun ConversationItem(
     }
 
     val hasUnread = conversation.unreadCount > 0L
-    val avatarBorderColor =
-        if (hasUnread) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
-        } else {
-            MaterialTheme.colorScheme.outline.copy(alpha = 0.72f)
-        }
+    val avatarBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.48f)
 
     // Worker metadata timestamps match the authenticated sentAtMillis value.
     // Use local plaintext only for the latest item (or a newer queued send).
@@ -2042,66 +2086,97 @@ private fun ConversationItem(
     val previewText = visibleLocalPreview?.text ?: conversation.safeInboxPreview()
 
     val isContextMenuFocused = showActions && !isSelectionMode
+    val isPressedFocused = pressedConversationId == conversation.chatId && !isSelectionMode
+    val isContextMenuBackground =
+        (isContextMenuOpen || pressedConversationId != null) &&
+            !isContextMenuFocused &&
+            !isPressedFocused &&
+            !isSelectionMode
+
+    val interactionSource = remember(conversation.chatId) {
+        MutableInteractionSource()
+    }
+    val isRowPressed by interactionSource.collectIsPressedAsState()
+
+    LaunchedEffect(conversation.chatId, isRowPressed, isSelectionMode) {
+        onPressedChange(conversation.chatId, isRowPressed && !isSelectionMode)
+    }
+
     val contextDimAlpha by animateFloatAsState(
-        targetValue = if (isContextMenuOpen && !isContextMenuFocused && !isSelectionMode) {
-            0.48f
-        } else {
-            1f
-        },
-        animationSpec = tween(175),
+        targetValue = if (isContextMenuBackground) 0.64f else 1f,
+        animationSpec = tween(durationMillis = 150),
         label = "conversationContextDim"
     )
-    val rowElevation by animateDpAsState(
-        targetValue = if (isContextMenuFocused) 8.dp else 0.dp,
-        animationSpec = spring(dampingRatio = 0.82f, stiffness = 460f),
-        label = "conversationContextElevation"
+    val contextBlurRadius by animateFloatAsState(
+        targetValue = if (isContextMenuBackground) 2.8f else 0f,
+        animationSpec = tween(durationMillis = 160),
+        label = "conversationContextBlur"
     )
+    val contextFocusScale by animateFloatAsState(
+        targetValue = when {
+            isContextMenuFocused -> 1.04f
+            isPressedFocused -> 1.026f
+            else -> 1f
+        },
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 520f),
+        label = "conversationContextScale"
+    )
+
+    // Multi-selection uses a quiet neutral row treatment. The checkmark remains
+    // the explicit selected-state cue; avoid a green row halo or border.
     val rowSurfaceColor by animateColorAsState(
-        targetValue = if (isContextMenuFocused) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.64f)
-        } else if (isSelected) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.34f)
-        } else if (hasUnread) {
-            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.24f)
+        targetValue = if (isSelected) {
+            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.34f)
         } else {
             MaterialTheme.colorScheme.surface
         },
-        animationSpec = tween(180),
+        animationSpec = InChatMotion.effects(210),
         label = "conversationSelectionSurface"
     )
     val rowBorderColor by animateColorAsState(
-        targetValue = if (isContextMenuFocused) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.96f)
-        } else if (isSelected) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.72f)
-        } else if (hasUnread) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.38f)
-        } else {
-            MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.68f)
-        },
-        animationSpec = tween(180),
+        targetValue = MaterialTheme.colorScheme.outlineVariant.copy(
+            alpha = if (isSelected) 0.82f else 0.68f
+        ),
+        animationSpec = InChatMotion.effects(210),
         label = "conversationSelectionBorder"
     )
+    val rowBorderWidth by animateDpAsState(
+        targetValue = if (isSelected) 1.25.dp else 0.75.dp,
+        animationSpec = InChatMotion.effects(210),
+        label = "conversationSelectionBorderWidth"
+    )
 
-    Box(modifier = itemModifier) {
+    val isFocusedRow = isContextMenuFocused || isPressedFocused
+
+    Box(
+        modifier = itemModifier.zIndex(if (isFocusedRow) 1f else 0f)
+    ) {
         Surface(
             modifier = Modifier
-                .graphicsLayer(alpha = contextDimAlpha)
+                .blur(
+                    radius = contextBlurRadius.dp,
+                    edgeTreatment = BlurredEdgeTreatment.Unbounded
+                )
+                .graphicsLayer {
+                    alpha = contextDimAlpha
+                    scaleX = contextFocusScale
+                    scaleY = contextFocusScale
+                }
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 3.dp)
                 .combinedClickable(
-                    interactionSource = null,
-                    indication = LocalIndication.current,
+                    interactionSource = interactionSource,
+                    indication = null,
                     onClick = onClick,
                     onLongClick = onLongClick
                 ),
             shape = RoundedCornerShape(18.dp),
             color = rowSurfaceColor,
             border = BorderStroke(
-                width = if (isContextMenuFocused) 1.25.dp else 0.75.dp,
+                width = rowBorderWidth,
                 color = rowBorderColor
             ),
-            shadowElevation = rowElevation
+            shadowElevation = 0.dp
         ) {
             Row(
                 modifier = Modifier
@@ -2113,13 +2188,16 @@ private fun ConversationItem(
                     visible = isSelectionMode,
                     enter = fadeIn(animationSpec = tween(130)) +
                         scaleIn(initialScale = 0.72f, animationSpec = tween(160)),
-                    exit = fadeOut(animationSpec = tween(110)) +
-                        scaleOut(targetScale = 0.72f, animationSpec = tween(120))
+                    exit = fadeOut(animationSpec = InChatMotion.effects(155)) +
+                        scaleOut(
+                            targetScale = 0.78f,
+                            animationSpec = InChatMotion.contentSpring()
+                        )
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         val selectorFill by animateColorAsState(
                             targetValue = if (isSelected) {
-                                MaterialTheme.colorScheme.primary
+                                MaterialTheme.colorScheme.surfaceVariant
                             } else {
                                 MaterialTheme.colorScheme.surface
                             },
@@ -2127,11 +2205,9 @@ private fun ConversationItem(
                             label = "conversationSelectorFill"
                         )
                         val selectorBorder by animateColorAsState(
-                            targetValue = if (isSelected) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.outline.copy(alpha = 0.82f)
-                            },
+                            targetValue = MaterialTheme.colorScheme.outline.copy(
+                                alpha = if (isSelected) 0.9f else 0.82f
+                            ),
                             animationSpec = tween(150),
                             label = "conversationSelectorBorder"
                         )
@@ -2151,15 +2227,18 @@ private fun ConversationItem(
                                         initialScale = 0.58f,
                                         animationSpec = spring(dampingRatio = 0.72f, stiffness = 520f)
                                     ),
-                                exit = fadeOut(animationSpec = tween(90)) +
-                                    scaleOut(targetScale = 0.58f, animationSpec = tween(100))
+                                exit = fadeOut(animationSpec = InChatMotion.effects(135)) +
+                                    scaleOut(
+                                        targetScale = 0.68f,
+                                        animationSpec = InChatMotion.contentSpring()
+                                    )
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
                                         imageVector = Icons.Default.Check,
                                         contentDescription = "Selected",
                                         modifier = Modifier.size(15.dp),
-                                        tint = MaterialTheme.colorScheme.onPrimary
+                                        tint = MaterialTheme.colorScheme.primary
                                     )
                                 }
                             }
@@ -2278,37 +2357,24 @@ private fun ConversationItem(
                         } else {
                             FontWeight.Normal
                         },
-                        color = if (hasUnread) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1
                     )
 
                     if (hasUnread) {
-                        Surface(
+                        Text(
+                            text = if (conversation.unreadCount > 99L) {
+                                "99+"
+                            } else {
+                                conversation.unreadCount.toString()
+                            },
                             modifier = Modifier.padding(top = 7.dp),
-                            shape = RoundedCornerShape(9.dp),
+                            fontFamily = GoogleSansFlex,
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = FontWeight.SemiBold,
                             color = MaterialTheme.colorScheme.primary
-                        ) {
-                            Text(
-                                text = if (conversation.unreadCount > 99L) {
-                                    "99+"
-                                } else {
-                                    conversation.unreadCount.toString()
-                                },
-                                modifier = Modifier.padding(
-                                    horizontal = 7.dp,
-                                    vertical = 3.dp
-                                ),
-                                fontFamily = GoogleSansFlex,
-                                fontSize = 9.sp,
-                                lineHeight = 11.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onPrimary
-                            )
-                        }
+                        )
                     }
                 }
             }

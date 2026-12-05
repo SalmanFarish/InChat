@@ -226,13 +226,11 @@ fun ChatMessageActionsDialog(
                         onClick = if (confirmingDeleteForMeState.value) onDeleteForMe else onDeleteForEveryone
                     )
                 } else {
-                    if (!isEncryptedMessage) {
-                        MessageActionRow(
-                            icon = Icons.AutoMirrored.Outlined.Reply,
-                            title = "Reply",
-                            onClick = onReply
-                        )
-                    }
+                    MessageActionRow(
+                        icon = Icons.AutoMirrored.Outlined.Reply,
+                        title = "Reply",
+                        onClick = onReply
+                    )
                     MessageActionRow(
                         icon = Icons.Outlined.Info,
                         title = "Info",

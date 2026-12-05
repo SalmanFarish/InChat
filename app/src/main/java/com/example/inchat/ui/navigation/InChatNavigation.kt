@@ -6,16 +6,15 @@ import android.content.ContextWrapper
 import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.border
@@ -65,6 +64,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -100,6 +100,7 @@ import com.example.inchat.ui.search.SearchViewModel
 import com.example.inchat.ui.settings.PrivacySettingsScreen
 import com.example.inchat.ui.settings.SettingsScreen
 import com.example.inchat.ui.settings.DeviceTransferScreen
+import com.example.inchat.ui.settings.AppUpdateScreen
 import com.example.inchat.ui.theme.GoogleSansFlex
 import com.example.inchat.ui.theme.InChatMotion
 import kotlinx.coroutines.delay
@@ -422,20 +423,16 @@ fun InChatApp(
         bottomBar = {
             AnimatedVisibility(
                 visible = showBottomBar && !isHomeSelectionMode,
+                // Resize from the bottom with the selection action dock.
+                // Avoid stacking a vertical slide on top of the size animation.
                 enter = expandVertically(
                     expandFrom = Alignment.Bottom,
                     animationSpec = InChatMotion.navigationSpring()
-                ) + slideInVertically(
-                    initialOffsetY = { it / 3 },
-                    animationSpec = InChatMotion.navigationSpring()
-                ) + fadeIn(animationSpec = InChatMotion.effects(190)),
+                ) + fadeIn(animationSpec = InChatMotion.effects(185)),
                 exit = shrinkVertically(
                     shrinkTowards = Alignment.Bottom,
                     animationSpec = InChatMotion.navigationSpring()
-                ) + slideOutVertically(
-                    targetOffsetY = { it / 3 },
-                    animationSpec = InChatMotion.navigationSpring()
-                ) + fadeOut(animationSpec = InChatMotion.effects(150))
+                ) + fadeOut(animationSpec = InChatMotion.effects(155))
             ) {
                 InChatBottomBar(
                     pagerState = pagerState,
@@ -862,7 +859,16 @@ fun InChatApp(
 
                     onDeviceTransferClick = {
                         navController.navigate("device_transfer")
+                    },
+                    onAppUpdatesClick = {
+                        navController.navigate("app_updates")
                     }
+                )
+            }
+
+            composable("app_updates") {
+                AppUpdateScreen(
+                    onBackClick = { handleBack() }
                 )
             }
 
@@ -1528,10 +1534,9 @@ private fun InChatBottomBar(
                 )
                 .padding(4.dp)
         ) {
-            // Every destination keeps one fixed-width slot. Only the
-            // selection pill moves, so the other icons never get pushed.
+            // The indicator follows the pager's live position, so taps and
+            // finger swipes use the same continuous movement.
             val slotWidth = maxWidth / bottomNavItems.size
-            // Track the pager continuously during finger swipes and tab animations.
             val pagerPosition = (
                 pagerState.currentPage.toFloat() +
                     pagerState.currentPageOffsetFraction
@@ -1554,9 +1559,13 @@ private fun InChatBottomBar(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 bottomNavItems.forEachIndexed { index, item ->
+                    val selectionProgress = (
+                        1f - kotlin.math.abs(pagerPosition - index.toFloat())
+                    ).coerceIn(0f, 1f)
+
                     BottomNavigationItem(
                         item = item,
-                        selected = pagerState.targetPage == index,
+                        selectionProgress = selectionProgress,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxSize(),
@@ -1571,25 +1580,17 @@ private fun InChatBottomBar(
 @Composable
 private fun BottomNavigationItem(
     item: BottomNavItem,
-    selected: Boolean,
+    selectionProgress: Float,
     modifier: Modifier,
     onClick: () -> Unit
 ) {
-    val contentColor by animateColorAsState(
-        targetValue = if (selected) {
-            MaterialTheme.colorScheme.primary
-        } else {
-            MaterialTheme.colorScheme.onSurfaceVariant
-        },
-        animationSpec = InChatMotion.effects(180),
-        label = "bottomNavContent"
+    val contentColor = lerp(
+        start = MaterialTheme.colorScheme.onSurfaceVariant,
+        stop = MaterialTheme.colorScheme.primary,
+        fraction = selectionProgress
     )
-
-    val iconSize by animateFloatAsState(
-        targetValue = if (selected) 25f else 23f,
-        animationSpec = InChatMotion.contentSpring(),
-        label = "bottomNavIconSize"
-    )
+    val iconSize = 23f + (2f * selectionProgress)
+    val selected = selectionProgress >= 0.55f
 
     Row(
         modifier = modifier
@@ -1603,22 +1604,32 @@ private fun BottomNavigationItem(
             modifier = Modifier.size(34.dp),
             contentAlignment = Alignment.Center
         ) {
-            Icon(
-                imageVector = if (selected) item.selectedIcon else item.unselectedIcon,
-                contentDescription = item.label,
-                tint = contentColor,
-                modifier = Modifier.size(iconSize.dp)
-            )
+            Crossfade(
+                targetState = selected,
+                animationSpec = InChatMotion.effects(125),
+                label = "bottomNavIcon"
+            ) { isSelected ->
+                Icon(
+                    imageVector = if (isSelected) item.selectedIcon else item.unselectedIcon,
+                    contentDescription = item.label,
+                    tint = contentColor,
+                    modifier = Modifier.size(iconSize.dp)
+                )
+            }
         }
 
-        androidx.compose.animation.AnimatedVisibility(
+        AnimatedVisibility(
             visible = selected,
-            enter = androidx.compose.animation.fadeIn(
-                animationSpec = InChatMotion.effects(100)
-            ),
-            exit = androidx.compose.animation.fadeOut(
-                animationSpec = InChatMotion.effects(90)
-            )
+            enter = fadeIn(animationSpec = InChatMotion.effects(155)) +
+                expandHorizontally(
+                    expandFrom = Alignment.Start,
+                    animationSpec = InChatMotion.contentSpring()
+                ),
+            exit = fadeOut(animationSpec = InChatMotion.effects(130)) +
+                shrinkHorizontally(
+                    shrinkTowards = Alignment.Start,
+                    animationSpec = InChatMotion.contentSpring()
+                )
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically
