@@ -34,12 +34,13 @@ import com.example.inchat.crypto.SasVerificationMessageDao
 import com.example.inchat.crypto.SasVerificationMessageEntity
 
 @Database(
-    entities = [CachedMessageEntity::class, OlmDeviceDeliveryEntity::class, OlmDeliveryReceiptEntity::class, OlmInboundReceiptEntity::class, SasVerificationMessageEntity::class, EncryptedOlmMessageEntity::class, EncryptedGroupMessageEntity::class, EncryptedGroupMessageReceiptEntity::class, EncryptedGroupPendingMessageEntity::class, OlmGroupKeyDistributionEntity::class, EncryptedGroupOutgoingCommitEntity::class, EncryptedDirectOutgoingCommitEntity::class, EncryptedDirectPendingMessageEntity::class, OlmDeliverySequenceEntity::class],
-    version = 24,
+    entities = [CachedMessageEntity::class, CachedConversationEntity::class, OlmDeviceDeliveryEntity::class, OlmDeliveryReceiptEntity::class, OlmInboundReceiptEntity::class, SasVerificationMessageEntity::class, EncryptedOlmMessageEntity::class, EncryptedGroupMessageEntity::class, EncryptedGroupMessageReceiptEntity::class, EncryptedGroupPendingMessageEntity::class, OlmGroupKeyDistributionEntity::class, EncryptedGroupOutgoingCommitEntity::class, EncryptedDirectOutgoingCommitEntity::class, EncryptedDirectPendingMessageEntity::class, OlmDeliverySequenceEntity::class],
+    version = 26,
     exportSchema = false,
 )
 abstract class LocalChatDatabase : RoomDatabase() {
     abstract fun messageDao(): LocalChatDao
+    abstract fun cachedConversationDao(): CachedConversationDao
     abstract fun olmDeliveryQueueDao(): OlmDeliveryQueueDao
     abstract fun olmDeliveryReceiptDao(): OlmDeliveryReceiptDao
     abstract fun olmInboundReceiptDao(): OlmInboundReceiptDao
@@ -720,13 +721,47 @@ abstract class LocalChatDatabase : RoomDatabase() {
             }
         }
 
+        internal val MIGRATION_24_25 = object : Migration(24, 25) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS cached_conversations (
+                        ownerUserId TEXT NOT NULL,
+                        chatId TEXT NOT NULL,
+                        otherUserId TEXT NOT NULL,
+                        otherUsername TEXT NOT NULL,
+                        lastMessage TEXT NOT NULL,
+                        lastTimestamp INTEGER NOT NULL,
+                        lastSenderId TEXT NOT NULL,
+                        unreadCount INTEGER NOT NULL,
+                        chatType TEXT NOT NULL,
+                        groupName TEXT NOT NULL,
+                        memberCount INTEGER NOT NULL,
+                        lastSenderNickname TEXT NOT NULL,
+                        isPinned INTEGER NOT NULL,
+                        isHidden INTEGER NOT NULL,
+                        isFavorite INTEGER NOT NULL,
+                        updatedAtMillis INTEGER NOT NULL,
+                        PRIMARY KEY(ownerUserId, chatId)
+                    )
+                    """.trimIndent(),
+                )
+            }
+        }
+
+        internal val MIGRATION_25_26 = object : Migration(25, 26) {
+            override fun migrate(database: SupportSQLiteDatabase) {
+                database.execSQL("ALTER TABLE cached_messages ADD COLUMN forwarded INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
         @Volatile private var INSTANCE: LocalChatDatabase? = null
 
         fun getInstance(context: Context): LocalChatDatabase =
             INSTANCE ?: synchronized(this) {
                 INSTANCE ?: Room.databaseBuilder(
                     context.applicationContext, LocalChatDatabase::class.java, "inchat-local.db",
-                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24)
+                ).addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11, MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14, MIGRATION_14_15, MIGRATION_15_16, MIGRATION_16_17, MIGRATION_17_18, MIGRATION_18_19, MIGRATION_19_20, MIGRATION_20_21, MIGRATION_21_22, MIGRATION_22_23, MIGRATION_23_24, MIGRATION_24_25, MIGRATION_25_26)
                     .build().also { INSTANCE = it }
             }
     }

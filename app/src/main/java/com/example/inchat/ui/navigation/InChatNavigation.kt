@@ -1,31 +1,57 @@
 package com.example.inchat.ui.navigation
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.pm.PackageManager
+import android.graphics.RenderEffect as AndroidRenderEffect
+import android.graphics.RuntimeShader
+import android.graphics.Shader
 import android.net.Uri
+import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.SizeTransform
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.ime
+import androidx.compose.foundation.layout.navigationBarsIgnoringVisibility
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.fillMaxSize
@@ -33,25 +59,22 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.draw.clip
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Home
-import androidx.compose.material.icons.filled.Person
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Person
-import androidx.compose.material.icons.outlined.Search
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -59,15 +82,40 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import com.example.inchat.calls.InChatCallCoordinator
+import com.example.inchat.calls.InChatCallOverlay
+import com.example.inchat.notification.InAppNotificationBannerHost
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.asComposeRenderEffect
+import androidx.compose.ui.graphics.drawscope.translate
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.layer.GraphicsLayer
+import androidx.compose.ui.graphics.layer.drawLayer
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.rememberGraphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.path
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.lerp
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.lerp as lerpDp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavHostController
@@ -78,27 +126,53 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import androidx.navigation.navDeepLink
+import com.example.inchat.data.model.User
 import com.example.inchat.data.repository.UserRepository
 import com.example.inchat.ui.auth.AuthViewModel
+import com.example.inchat.ui.components.InChatLoadingIndicator
+import com.example.inchat.ui.chat.AudioPlaybackSource
 import com.example.inchat.ui.chat.ChatInfoScreen
 import com.example.inchat.ui.chat.ChatScreen
+import com.example.inchat.ui.chat.ChatSharedMediaScreen
 import com.example.inchat.ui.chat.ChatViewModel
 import com.example.inchat.ui.chat.CreateGroupScreen
+import com.example.inchat.ui.chat.GlobalAudioPlaybackBar
+import com.example.inchat.ui.chat.GlobalAudioPlaybackManager
 import com.example.inchat.ui.chat.GroupChatScreen
 import com.example.inchat.ui.chat.GroupInfoScreen
+import com.example.inchat.ui.chat.GroupSharedMediaScreen
+import com.example.inchat.ui.chat.LocalAudioPlaybackSource
 import com.example.inchat.ui.chat.NewMessageScreen
 import com.example.inchat.ui.chat.GroupChatViewModel
+import com.example.inchat.ui.chat.SavedMessagesInfoScreen
+import com.example.inchat.ui.chat.SavedMessagesScreen
 import com.example.inchat.ui.home.HomeScreen
 import com.example.inchat.ui.home.HomeViewModel
+import com.example.inchat.ui.profile.CallHistoryScreen
 import com.example.inchat.ui.profile.EditProfileScreen
 import com.example.inchat.ui.profile.ProfilePhotoScreen
 import com.example.inchat.ui.profile.ProfileScreen
 import com.example.inchat.ui.profile.PublicProfileScreen
+import com.example.inchat.ui.profile.PublicProfileSheetHost
+import com.example.inchat.ui.profile.PublicProfileTarget
 import com.example.inchat.ui.profile.PublicProfileViewModel
 import com.example.inchat.ui.search.SearchScreen
 import com.example.inchat.ui.search.SearchViewModel
+import com.example.inchat.ui.settings.AboutScreen
+import com.example.inchat.ui.settings.AccountSecurityScreen
+import com.example.inchat.ui.settings.BlockedUsersScreen
+import com.example.inchat.ui.settings.ChangePasswordScreen
+import com.example.inchat.ui.settings.ChatBackupScreen
+import com.example.inchat.ui.settings.ChatPreferencesScreen
+import com.example.inchat.ui.settings.ColorPaletteScreen
+import com.example.inchat.ui.settings.DeleteAccountScreen
+import com.example.inchat.ui.settings.DevicesScreen
+import com.example.inchat.ui.settings.NotificationSettingsScreen
+import com.example.inchat.ui.settings.PasswordRecoveryScreen
 import com.example.inchat.ui.settings.PrivacySettingsScreen
+import com.example.inchat.ui.settings.RestoreBackupPromptSheet
 import com.example.inchat.ui.settings.SettingsScreen
+import com.example.inchat.ui.settings.StorageAndMediaScreen
 import com.example.inchat.ui.settings.DeviceTransferScreen
 import com.example.inchat.ui.settings.AppUpdateScreen
 import com.example.inchat.ui.theme.GoogleSansFlex
@@ -115,6 +189,11 @@ private fun Context.findActivity(): Activity? = when (this) {
 private fun isConversationRoute(route: String?): Boolean =
     route?.startsWith("chat/") == true || route?.startsWith("group_chat/") == true
 
+private fun isMediaViewerRoute(route: String?): Boolean =
+    route == "profile_photo" ||
+        route?.startsWith("chat_shared_media/") == true ||
+        route?.startsWith("group_shared_media/") == true
+
 data class NotificationChatTarget(
     val recipientUserId: String,
     val chatId: String,
@@ -130,6 +209,169 @@ private data class BottomNavItem(
     val unselectedIcon: ImageVector
 )
 
+private val M3HomeFilledIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "M3HomeFilled",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(11.35f, 3.55f)
+            quadTo(12f, 3.05f, 12.65f, 3.55f)
+            lineTo(19.2f, 8.75f)
+            quadTo(19.8f, 9.25f, 19.8f, 10.05f)
+            lineTo(19.8f, 19.2f)
+            quadTo(19.8f, 20.5f, 18.5f, 20.5f)
+            lineTo(14.8f, 20.5f)
+            quadTo(14.2f, 20.5f, 14.2f, 19.9f)
+            lineTo(14.2f, 14.6f)
+            quadTo(14.2f, 13.8f, 13.4f, 13.8f)
+            lineTo(10.6f, 13.8f)
+            quadTo(9.8f, 13.8f, 9.8f, 14.6f)
+            lineTo(9.8f, 19.9f)
+            quadTo(9.8f, 20.5f, 9.2f, 20.5f)
+            lineTo(5.5f, 20.5f)
+            quadTo(4.2f, 20.5f, 4.2f, 19.2f)
+            lineTo(4.2f, 10.05f)
+            quadTo(4.2f, 9.25f, 4.8f, 8.75f)
+            close()
+        }
+    }.build()
+}
+
+private val M3HomeOutlinedIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "M3HomeOutlined",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        ) {
+            moveTo(4.5f, 9.8f)
+            lineTo(11.4f, 4.1f)
+            quadTo(12f, 3.6f, 12.6f, 4.1f)
+            lineTo(19.5f, 9.8f)
+            lineTo(19.5f, 19.0f)
+            quadTo(19.5f, 20.1f, 18.4f, 20.1f)
+            lineTo(14.5f, 20.1f)
+            lineTo(14.5f, 14.6f)
+            quadTo(14.5f, 13.7f, 13.6f, 13.7f)
+            lineTo(10.4f, 13.7f)
+            quadTo(9.5f, 13.7f, 9.5f, 14.6f)
+            lineTo(9.5f, 20.1f)
+            lineTo(5.6f, 20.1f)
+            quadTo(4.5f, 20.1f, 4.5f, 19.0f)
+            close()
+        }
+    }.build()
+}
+
+private val M3SearchFilledIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "M3SearchFilled",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 2.6f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        ) {
+            moveTo(16.5f, 10.5f)
+            arcTo(6.0f, 6.0f, 0f, isMoreThanHalf = true, isPositiveArc = true, 4.5f, 10.5f)
+            arcTo(6.0f, 6.0f, 0f, isMoreThanHalf = true, isPositiveArc = true, 16.5f, 10.5f)
+            moveTo(14.9f, 14.9f)
+            lineTo(19.6f, 19.6f)
+        }
+    }.build()
+}
+
+private val M3SearchOutlinedIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "M3SearchOutlined",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        ) {
+            moveTo(16.7f, 10.5f)
+            arcTo(6.2f, 6.2f, 0f, isMoreThanHalf = true, isPositiveArc = true, 4.3f, 10.5f)
+            arcTo(6.2f, 6.2f, 0f, isMoreThanHalf = true, isPositiveArc = true, 16.7f, 10.5f)
+            moveTo(15.1f, 15.1f)
+            lineTo(19.8f, 19.8f)
+        }
+    }.build()
+}
+
+private val M3PersonFilledIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "M3PersonFilled",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(fill = SolidColor(Color.Black)) {
+            moveTo(15.8f, 7.8f)
+            arcTo(3.8f, 3.8f, 0f, isMoreThanHalf = true, isPositiveArc = true, 8.2f, 7.8f)
+            arcTo(3.8f, 3.8f, 0f, isMoreThanHalf = true, isPositiveArc = true, 15.8f, 7.8f)
+            close()
+            moveTo(4.5f, 18.8f)
+            curveTo(4.5f, 15.6f, 7.8f, 13.8f, 12f, 13.8f)
+            curveTo(16.2f, 13.8f, 19.5f, 15.6f, 19.5f, 18.8f)
+            quadTo(19.5f, 20.2f, 18.1f, 20.2f)
+            lineTo(5.9f, 20.2f)
+            quadTo(4.5f, 20.2f, 4.5f, 18.8f)
+            close()
+        }
+    }.build()
+}
+
+private val M3PersonOutlinedIcon: ImageVector by lazy {
+    ImageVector.Builder(
+        name = "M3PersonOutlined",
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply {
+        path(
+            stroke = SolidColor(Color.Black),
+            strokeLineWidth = 1.9f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        ) {
+            moveTo(15.6f, 7.8f)
+            arcTo(3.6f, 3.6f, 0f, isMoreThanHalf = true, isPositiveArc = true, 8.4f, 7.8f)
+            arcTo(3.6f, 3.6f, 0f, isMoreThanHalf = true, isPositiveArc = true, 15.6f, 7.8f)
+            moveTo(4.8f, 19.0f)
+            curveTo(4.8f, 15.8f, 8.0f, 14.0f, 12f, 14.0f)
+            curveTo(16.0f, 14.0f, 19.2f, 15.8f, 19.2f, 19.0f)
+            quadTo(19.2f, 20.0f, 18.2f, 20.0f)
+            lineTo(5.8f, 20.0f)
+            quadTo(4.8f, 20.0f, 4.8f, 19.0f)
+            close()
+        }
+    }.build()
+}
+
 private val bottomNavItems =
     listOf(
 
@@ -141,10 +383,10 @@ private val bottomNavItems =
                 "Home",
 
             selectedIcon =
-                Icons.Default.Home,
+                M3HomeFilledIcon,
 
             unselectedIcon =
-                Icons.Outlined.Home
+                M3HomeOutlinedIcon
         ),
 
         BottomNavItem(
@@ -155,10 +397,10 @@ private val bottomNavItems =
                 "Search",
 
             selectedIcon =
-                Icons.Default.Search,
+                M3SearchFilledIcon,
 
             unselectedIcon =
-                Icons.Outlined.Search
+                M3SearchOutlinedIcon
         ),
 
         BottomNavItem(
@@ -169,10 +411,10 @@ private val bottomNavItems =
                 "Profile",
 
             selectedIcon =
-                Icons.Default.Person,
+                M3PersonFilledIcon,
 
             unselectedIcon =
-                Icons.Outlined.Person
+                M3PersonOutlinedIcon
         )
     )
 
@@ -183,8 +425,11 @@ fun InChatApp(
     authViewModel: AuthViewModel,
     homeViewModel: HomeViewModel,
     notificationTarget: NotificationChatTarget?,
-    onChatOpened: () -> Unit,
-    onNotificationHandled: () -> Unit
+    onNotificationHandled: () -> Unit,
+    profileDeepLinkUsername: String? = null,
+    onProfileDeepLinkHandled: () -> Unit = {},
+    shortcutDestination: String? = null,
+    onShortcutHandled: () -> Unit = {},
 ) {
 
     val navController =
@@ -225,7 +470,37 @@ fun InChatApp(
             ?.destination
             ?.route
 
+    val audioPlaybackState by GlobalAudioPlaybackManager.state.collectAsState()
+    val showGlobalAudioBar =
+        audioPlaybackState.isActive &&
+            !isConversationRoute(currentRoute) &&
+            currentRoute != "saved_messages" &&
+            !isMediaViewerRoute(currentRoute)
+
     val context = LocalContext.current
+
+    var showRestoreBackupSheet by remember(uid) { mutableStateOf(false) }
+    LaunchedEffect(uid) {
+        val hasLocalKey = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            com.example.inchat.crypto.SimpleE2eeKeyManager.hasLocalKeyPair(uid)
+        }
+        if (!hasLocalKey && !com.example.inchat.data.backup.BackupPreferences.isRestorePromptDismissed(context, uid)) {
+            showRestoreBackupSheet = true
+        }
+    }
+
+    DisposableEffect(context, uid) {
+        InChatCallCoordinator.startListening(context, uid)
+        onDispose {
+            val activity = context.findActivity()
+            if (activity?.isChangingConfigurations != true) {
+                InChatCallCoordinator.stopListening(endActiveCall = true)
+            }
+        }
+    }
+
+    InChatCallOverlay()
+
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
 
@@ -241,7 +516,7 @@ fun InChatApp(
 
     fun releaseBackNavigationLockAfterTransition() {
         navigationScope.launch {
-            delay(1_100)
+            delay(220)
             backNavigationInProgress = false
         }
     }
@@ -314,10 +589,6 @@ fun InChatApp(
         }
     }
 
-    val showBottomBar =
-        currentRoute ==
-                "home"
-
     /*
      * When returning from a nested destination, make sure the
      * persistent tab pager is fully settled before the Home
@@ -328,13 +599,9 @@ fun InChatApp(
     LaunchedEffect(
         currentRoute
     ) {
-        if (currentRoute != "home") {
+        if (currentRoute != null && currentRoute != "home") {
             isHomeSelectionMode = false
             rootBackPressDeadline = 0L
-        }
-
-        if (isConversationRoute(currentRoute)) {
-            onChatOpened()
         }
 
         if (
@@ -357,6 +624,23 @@ fun InChatApp(
      * NOTIFICATION CHAT
      * =========================================================
      */
+
+    LaunchedEffect(shortcutDestination, uid) {
+        val dest = shortcutDestination ?: return@LaunchedEffect
+        when (dest) {
+            "search" -> {
+                navController.popBackStack("home", false)
+                pagerState.scrollToPage(1)
+                searchFocusRequest++
+            }
+            "new_message" -> {
+                navController.navigate("new_message") {
+                    launchSingleTop = true
+                }
+            }
+        }
+        onShortcutHandled()
+    }
 
     LaunchedEffect(
         notificationTarget?.recipientUserId,
@@ -399,159 +683,249 @@ fun InChatApp(
         onNotificationHandled()
     }
 
-    Scaffold(
+    LaunchedEffect(profileDeepLinkUsername, uid) {
+        val targetUsername = profileDeepLinkUsername
+            ?.trim()
+            ?.removePrefix("@")
+            ?.takeIf { it.isNotBlank() }
+            ?: return@LaunchedEffect
 
-        containerColor =
-            MaterialTheme
-                .colorScheme
-                .background,
-
-        /*
-         * Child destinations already use their own Material 3
-         * Scaffold/TopAppBar and therefore own their system-bar
-         * insets. The root scaffold should only reserve space
-         * for this custom dock.
-         */
-        contentWindowInsets =
-            WindowInsets(
-                0,
-                0,
-                0,
-                0
-            ),
-
-        bottomBar = {
-            AnimatedVisibility(
-                visible = showBottomBar && !isHomeSelectionMode,
-                // Resize from the bottom with the selection action dock.
-                // Avoid stacking a vertical slide on top of the size animation.
-                enter = expandVertically(
-                    expandFrom = Alignment.Bottom,
-                    animationSpec = InChatMotion.navigationSpring()
-                ) + fadeIn(animationSpec = InChatMotion.effects(185)),
-                exit = shrinkVertically(
-                    shrinkTowards = Alignment.Bottom,
-                    animationSpec = InChatMotion.navigationSpring()
-                ) + fadeOut(animationSpec = InChatMotion.effects(155))
-            ) {
-                InChatBottomBar(
-                    pagerState = pagerState,
-                    onPageSelected = { page ->
-                        navigationScope.launch {
-                            pagerState.animateScrollToPage(
-                                page = page,
-                                animationSpec = InChatMotion.navigationSpring()
-                            )
-                        }
-                    }
-                )
+        dismissKeyboardBeforeOpeningConversation()
+        if (targetUsername.equals(username, ignoreCase = true)) {
+            navController.popBackStack("home", false)
+            pagerState.animateScrollToPage(
+                page = 2,
+                animationSpec = InChatMotion.navigationSpring(),
+            )
+        } else {
+            val encodedUsername = Uri.encode(targetUsername)
+            navController.navigate("profile?username=$encodedUsername&uid=") {
+                launchSingleTop = true
             }
         }
+        onProfileDeepLinkHandled()
+    }
 
-    ) { innerPadding ->
-
-        NavHost(
-
-            navController =
-                navController,
-
-            startDestination =
-                "home",
-
-            // Short shared-axis movement plus a soft fade connects screens
-            // without resizing or scaling the full content tree.
-            enterTransition = {
-                if (
-                    isConversationRoute(initialState.destination.route) ||
-                    isConversationRoute(targetState.destination.route)
-                ) {
-                    fadeIn(animationSpec = InChatMotion.effects(170))
-                } else {
-                    fadeIn(animationSpec = InChatMotion.effects(220)) +
-                        slideInHorizontally(
-                            initialOffsetX = { width -> width / 14 },
-                            animationSpec = InChatMotion.navigationSpring()
-                        )
-                }
-            },
-            exitTransition = {
-                if (
-                    isConversationRoute(initialState.destination.route) ||
-                    isConversationRoute(targetState.destination.route)
-                ) {
-                    fadeOut(animationSpec = InChatMotion.effects(145))
-                } else {
-                    fadeOut(animationSpec = InChatMotion.effects(155)) +
-                        slideOutHorizontally(
-                            targetOffsetX = { width -> -width / 28 },
-                            animationSpec = InChatMotion.navigationSpring()
-                        )
-                }
-            },
-            popEnterTransition = {
-                if (
-                    isConversationRoute(initialState.destination.route) ||
-                    isConversationRoute(targetState.destination.route)
-                ) {
-                    fadeIn(animationSpec = InChatMotion.effects(170))
-                } else {
-                    fadeIn(animationSpec = InChatMotion.effects(220)) +
-                        slideInHorizontally(
-                            initialOffsetX = { width -> -width / 14 },
-                            animationSpec = InChatMotion.navigationSpring()
-                        )
-                }
-            },
-            popExitTransition = {
-                if (
-                    isConversationRoute(initialState.destination.route) ||
-                    isConversationRoute(targetState.destination.route)
-                ) {
-                    fadeOut(animationSpec = InChatMotion.effects(145))
-                } else {
-                    fadeOut(animationSpec = InChatMotion.effects(155)) +
-                        slideOutHorizontally(
-                            targetOffsetX = { width -> width / 28 },
-                            animationSpec = InChatMotion.navigationSpring()
-                        )
-                }
-            },
-            predictivePopEnterTransition = { _ ->
-                if (
-                    isConversationRoute(initialState.destination.route) ||
-                    isConversationRoute(targetState.destination.route)
-                ) {
-                    fadeIn(animationSpec = InChatMotion.effects(170))
-                } else {
-                    fadeIn(animationSpec = InChatMotion.effects(220)) +
-                        slideInHorizontally(
-                            initialOffsetX = { width -> -width / 14 },
-                            animationSpec = InChatMotion.navigationSpring()
-                        )
-                }
-            },
-            predictivePopExitTransition = { _ ->
-                if (
-                    isConversationRoute(initialState.destination.route) ||
-                    isConversationRoute(targetState.destination.route)
-                ) {
-                    fadeOut(animationSpec = InChatMotion.effects(145))
-                } else {
-                    fadeOut(animationSpec = InChatMotion.effects(155)) +
-                        slideOutHorizontally(
-                            targetOffsetX = { width -> width / 28 },
-                            animationSpec = InChatMotion.navigationSpring()
-                        )
-                }
-            },
-
-            modifier =
-                Modifier
-                    .fillMaxSize()
-                    .padding(
-                        innerPadding
-                    )
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        Box(
+            modifier = Modifier.fillMaxSize()
         ) {
+            NavHost(
+
+                navController =
+                    navController,
+
+                startDestination =
+                    "home",
+
+                // Material 3 Expressive screen transitions:
+                // - Media viewers: expressive spring scale-reveal from center
+                // - Conversations: fluid horizontal push with subtle depth scale
+                // - Settings / Info / Utility screens: shared-axis slide + depth scale
+                enterTransition = {
+                    val target = targetState.destination.route
+                    val initial = initialState.destination.route
+                    when {
+                        isMediaViewerRoute(target) -> {
+                            fadeIn(animationSpec = InChatMotion.effects(160)) +
+                                scaleIn(
+                                    initialScale = 0.88f,
+                                    animationSpec = InChatMotion.mediaViewerSpring(),
+                                )
+                        }
+                        isConversationRoute(initial) || isConversationRoute(target) -> {
+                            slideInHorizontally(
+                                initialOffsetX = { width -> width },
+                                animationSpec = InChatMotion.navigationOffsetSpring()
+                            ) + scaleIn(
+                                initialScale = 0.94f,
+                                animationSpec = InChatMotion.navigationSpring()
+                            ) + fadeIn(animationSpec = InChatMotion.effects(150))
+                        }
+                        else -> {
+                            fadeIn(animationSpec = InChatMotion.effects(180)) +
+                                slideInHorizontally(
+                                    initialOffsetX = { width -> width / 6 },
+                                    animationSpec = InChatMotion.navigationOffsetSpring()
+                                ) +
+                                scaleIn(
+                                    initialScale = 0.92f,
+                                    animationSpec = InChatMotion.navigationSpring()
+                                )
+                        }
+                    }
+                },
+                exitTransition = {
+                    val target = targetState.destination.route
+                    val initial = initialState.destination.route
+                    when {
+                        isMediaViewerRoute(target) -> {
+                            fadeOut(animationSpec = InChatMotion.effects(150)) +
+                                scaleOut(
+                                    targetScale = 0.94f,
+                                    animationSpec = InChatMotion.mediaViewerSpring(),
+                                )
+                        }
+                        isConversationRoute(initial) || isConversationRoute(target) -> {
+                            slideOutHorizontally(
+                                targetOffsetX = { width -> -width / 5 },
+                                animationSpec = InChatMotion.navigationOffsetSpring()
+                            ) + scaleOut(
+                                targetScale = 0.94f,
+                                animationSpec = InChatMotion.navigationSpring()
+                            ) + fadeOut(animationSpec = InChatMotion.effects(160))
+                        }
+                        else -> {
+                            fadeOut(animationSpec = InChatMotion.effects(150)) +
+                                slideOutHorizontally(
+                                    targetOffsetX = { width -> -width / 10 },
+                                    animationSpec = InChatMotion.navigationOffsetSpring()
+                                ) +
+                                scaleOut(
+                                    targetScale = 0.95f,
+                                    animationSpec = InChatMotion.navigationSpring()
+                                )
+                        }
+                    }
+                },
+                popEnterTransition = {
+                    val target = targetState.destination.route
+                    val initial = initialState.destination.route
+                    when {
+                        isMediaViewerRoute(initial) -> {
+                            fadeIn(animationSpec = InChatMotion.effects(160)) +
+                                scaleIn(
+                                    initialScale = 0.94f,
+                                    animationSpec = InChatMotion.mediaViewerSpring(),
+                                )
+                        }
+                        isConversationRoute(initial) || isConversationRoute(target) -> {
+                            slideInHorizontally(
+                                initialOffsetX = { width -> -width / 5 },
+                                animationSpec = InChatMotion.navigationOffsetSpring()
+                            ) + scaleIn(
+                                initialScale = 0.94f,
+                                animationSpec = InChatMotion.navigationSpring()
+                            ) + fadeIn(animationSpec = InChatMotion.effects(160))
+                        }
+                        else -> {
+                            fadeIn(animationSpec = InChatMotion.effects(180)) +
+                                slideInHorizontally(
+                                    initialOffsetX = { width -> -width / 10 },
+                                    animationSpec = InChatMotion.navigationOffsetSpring()
+                                ) +
+                                scaleIn(
+                                    initialScale = 0.95f,
+                                    animationSpec = InChatMotion.navigationSpring()
+                                )
+                        }
+                    }
+                },
+                popExitTransition = {
+                    val target = targetState.destination.route
+                    val initial = initialState.destination.route
+                    when {
+                        isMediaViewerRoute(initial) -> {
+                            fadeOut(animationSpec = InChatMotion.effects(140)) +
+                                scaleOut(
+                                    targetScale = 0.88f,
+                                    animationSpec = InChatMotion.mediaViewerSpring(),
+                                )
+                        }
+                        isConversationRoute(initial) || isConversationRoute(target) -> {
+                            slideOutHorizontally(
+                                targetOffsetX = { width -> width },
+                                animationSpec = InChatMotion.navigationOffsetSpring()
+                            ) + scaleOut(
+                                targetScale = 0.95f,
+                                animationSpec = InChatMotion.navigationSpring()
+                            ) + fadeOut(animationSpec = InChatMotion.effects(150))
+                        }
+                        else -> {
+                            fadeOut(animationSpec = InChatMotion.effects(160)) +
+                                slideOutHorizontally(
+                                    targetOffsetX = { width -> width / 6 },
+                                    animationSpec = InChatMotion.navigationOffsetSpring()
+                                ) +
+                                scaleOut(
+                                    targetScale = 0.92f,
+                                    animationSpec = InChatMotion.navigationSpring()
+                                )
+                        }
+                    }
+                },
+                predictivePopEnterTransition = { _ ->
+                    val target = targetState.destination.route
+                    val initial = initialState.destination.route
+                    when {
+                        isMediaViewerRoute(initial) -> {
+                            fadeIn(animationSpec = InChatMotion.effects(160)) +
+                                scaleIn(
+                                    initialScale = 0.94f,
+                                    animationSpec = InChatMotion.mediaViewerSpring(),
+                                )
+                        }
+                        isConversationRoute(initial) || isConversationRoute(target) -> {
+                            slideInHorizontally(
+                                initialOffsetX = { width -> -width / 5 },
+                                animationSpec = InChatMotion.navigationOffsetSpring()
+                            ) + scaleIn(
+                                initialScale = 0.94f,
+                                animationSpec = InChatMotion.navigationSpring()
+                            ) + fadeIn(animationSpec = InChatMotion.effects(160))
+                        }
+                        else -> {
+                            fadeIn(animationSpec = InChatMotion.effects(180)) +
+                                slideInHorizontally(
+                                    initialOffsetX = { width -> -width / 10 },
+                                    animationSpec = InChatMotion.navigationOffsetSpring()
+                                ) +
+                                scaleIn(
+                                    initialScale = 0.95f,
+                                    animationSpec = InChatMotion.navigationSpring()
+                                )
+                        }
+                    }
+                },
+                predictivePopExitTransition = { _ ->
+                    val target = targetState.destination.route
+                    val initial = initialState.destination.route
+                    if (isMediaViewerRoute(initial)) {
+                        fadeOut(animationSpec = InChatMotion.effects(140)) +
+                            scaleOut(
+                                targetScale = 0.88f,
+                                animationSpec = InChatMotion.mediaViewerSpring(),
+                            )
+                    } else if (
+                        isConversationRoute(initial) ||
+                        isConversationRoute(target)
+                    ) {
+                        slideOutHorizontally(
+                            targetOffsetX = { width -> width },
+                            animationSpec = InChatMotion.navigationOffsetSpring()
+                        ) + scaleOut(
+                            targetScale = 0.95f,
+                            animationSpec = InChatMotion.navigationSpring()
+                        ) + fadeOut(animationSpec = InChatMotion.effects(150))
+                    } else {
+                        fadeOut(animationSpec = InChatMotion.effects(160)) +
+                            slideOutHorizontally(
+                                targetOffsetX = { width -> width / 6 },
+                                animationSpec = InChatMotion.navigationOffsetSpring()
+                            ) +
+                            scaleOut(
+                                targetScale = 0.92f,
+                                animationSpec = InChatMotion.navigationSpring()
+                            )
+                    }
+                },
+
+                modifier = Modifier.fillMaxSize()
+            ) {
 
             /*
              * ==================================================
@@ -569,39 +943,74 @@ fun InChatApp(
                     handleBack()
                 }
 
-                MainTabPager(
+                Box(
+                    modifier = Modifier.fillMaxSize()
+                ) {
+                    MainTabPager(
 
-                    pagerState =
-                        pagerState,
+                        pagerState =
+                            pagerState,
 
-                    uid =
-                        uid,
+                        uid =
+                            uid,
 
-                    username =
-                        username,
+                        username =
+                            username,
 
-                    authViewModel =
-                        authViewModel,
+                        authViewModel =
+                            authViewModel,
 
-                    homeViewModel =
-                        homeViewModel,
+                        homeViewModel =
+                            homeViewModel,
 
-                    navController =
-                        navController,
+                        navController =
+                            navController,
 
-                    searchFocusRequest =
-                        searchFocusRequest,
+                        searchFocusRequest =
+                            searchFocusRequest,
 
-                    homeSelectionMode =
-                        isHomeSelectionMode,
+                        homeSelectionMode =
+                            isHomeSelectionMode,
 
-                    onHomeSelectionModeChange = { enabled ->
-                        isHomeSelectionMode = enabled
-                    },
-                    onBeforeConversationOpen = {
-                        dismissKeyboardBeforeOpeningConversation()
+                        onHomeSelectionModeChange = { enabled ->
+                            isHomeSelectionMode = enabled
+                        },
+                        onBeforeConversationOpen = {
+                            dismissKeyboardBeforeOpeningConversation()
+                        }
+                    )
+
+                    AnimatedVisibility(
+                        visible = !isHomeSelectionMode,
+                        modifier = Modifier.align(Alignment.BottomCenter),
+                        enter = slideInVertically(
+                            initialOffsetY = { it / 2 },
+                            animationSpec = InChatMotion.navigationOffsetSpring()
+                        ) + scaleIn(
+                            initialScale = 0.92f,
+                            animationSpec = InChatMotion.navigationSpring()
+                        ) + fadeIn(animationSpec = InChatMotion.effects(160)),
+                        exit = slideOutVertically(
+                            targetOffsetY = { it },
+                            animationSpec = InChatMotion.navigationOffsetSpring()
+                        ) + scaleOut(
+                            targetScale = 0.92f,
+                            animationSpec = InChatMotion.navigationSpring()
+                        ) + fadeOut(animationSpec = InChatMotion.effects(140))
+                    ) {
+                        InChatBottomBar(
+                            pagerState = pagerState,
+                            onPageSelected = { page ->
+                                navigationScope.launch {
+                                    pagerState.animateScrollToPage(
+                                        page = page,
+                                        animationSpec = InChatMotion.pagerSpring()
+                                    )
+                                }
+                            }
+                        )
                     }
-                )
+                }
             }
 
             /*
@@ -679,7 +1088,7 @@ fun InChatApp(
                             Alignment.Center
                     ) {
 
-                        CircularProgressIndicator()
+                        InChatLoadingIndicator(size = 40.dp)
                     }
 
                 } else {
@@ -807,11 +1216,15 @@ fun InChatApp(
                     },
 
                     onProfileSaved = {
+                            savedUsername,
                             savedDisplayName,
                             savedBio ->
 
                         authViewModel
                             .applySavedProfileState(
+                                username =
+                                    savedUsername,
+
                                 displayName =
                                     savedDisplayName,
 
@@ -820,7 +1233,76 @@ fun InChatApp(
                             )
 
                         handleBack()
+                    },
+
+                    onProfilePhotoClick = {
+                        navController.navigate("profile_photo") {
+                            launchSingleTop = true
+                        }
                     }
+                )
+            }
+
+            composable(
+                "saved_messages"
+            ) { entry ->
+                val openSearchTrigger by entry.savedStateHandle
+                    .getStateFlow("open_saved_search", 0)
+                    .collectAsState()
+                SavedMessagesScreen(
+                    currentUserId = uid,
+                    currentNickname = username,
+                    onBackClick = { handleBack() },
+                    onChatInfoClick = {
+                        navController.navigate("saved_messages_info") {
+                            launchSingleTop = true
+                        }
+                    },
+                    openSearchTrigger = openSearchTrigger,
+                    onOpenPrivateChat = { targetUser ->
+                        dismissKeyboardBeforeOpeningConversation()
+                        val encodedName = Uri.encode(targetUser.username)
+                        navController.navigate(
+                            "chat/${targetUser.uid}?otherUserNickname=$encodedName"
+                        ) {
+                            launchSingleTop = true
+                        }
+                    },
+                )
+            }
+
+            composable(
+                "saved_messages_info"
+            ) {
+                SavedMessagesInfoScreen(
+                    currentUserId = uid,
+                    onBackClick = { handleBack() },
+                    onSearchClick = {
+                        val prevHandle = navController.previousBackStackEntry?.savedStateHandle
+                        val nextCount = (prevHandle?.get<Int>("open_saved_search") ?: 0) + 1
+                        prevHandle?.set("open_saved_search", nextCount)
+                        handleBack()
+                    },
+                )
+            }
+
+            composable(
+                "call_history"
+            ) {
+                CallHistoryScreen(
+                    uid = uid,
+                    username = username,
+                    authViewModel = authViewModel,
+                    onBackClick = { handleBack() },
+                    onOpenChat = { peerUid, peerName ->
+                        dismissKeyboardBeforeOpeningConversation()
+                        val encodedName = Uri.encode(peerName)
+                        navController.navigate(
+                            "chat/$peerUid?otherUserNickname=$encodedName"
+                        ) {
+                            launchSingleTop = true
+                        }
+                    },
                 )
             }
 
@@ -835,34 +1317,167 @@ fun InChatApp(
             ) {
 
                 SettingsScreen(
-
-                    username =
-                        username,
-
-                    uid =
-                        uid,
-
-                    authViewModel =
-                        authViewModel,
-
-                    onBackClick = {
-
-                        handleBack()
+                    username = username,
+                    uid = uid,
+                    authViewModel = authViewModel,
+                    onBackClick = { handleBack() },
+                    onAccountSecurityClick = {
+                        navController.navigate("account_security") {
+                            launchSingleTop = true
+                        }
                     },
-
+                    onDevicesClick = {
+                        navController.navigate("devices") {
+                            launchSingleTop = true
+                        }
+                    },
                     onPrivacyClick = {
-
-                        navController.navigate(
-                            "privacy_settings"
-                        )
+                        navController.navigate("privacy_settings") {
+                            launchSingleTop = true
+                        }
                     },
-
-                    onDeviceTransferClick = {
-                        navController.navigate("device_transfer")
+                    onNotificationsClick = {
+                        navController.navigate("notification_settings") {
+                            launchSingleTop = true
+                        }
+                    },
+                    onStorageMediaClick = {
+                        navController.navigate("storage_and_media") {
+                            launchSingleTop = true
+                        }
+                    },
+                    onChatBackupClick = {
+                        navController.navigate("chat_backup") {
+                            launchSingleTop = true
+                        }
+                    },
+                    onColorPaletteClick = {
+                        navController.navigate("chat_preferences") {
+                            launchSingleTop = true
+                        }
                     },
                     onAppUpdatesClick = {
-                        navController.navigate("app_updates")
+                        navController.navigate("app_updates") {
+                            launchSingleTop = true
+                        }
+                    },
+                    onAboutClick = {
+                        navController.navigate("about") {
+                            launchSingleTop = true
+                        }
                     }
+                )
+            }
+
+            composable("account_security") {
+                AccountSecurityScreen(
+                    username = username,
+                    uid = uid,
+                    authViewModel = authViewModel,
+                    onBackClick = { handleBack() },
+                    onChangePasswordClick = {
+                        navController.navigate("change_password") {
+                            launchSingleTop = true
+                        }
+                    },
+                    onPasswordRecoveryClick = {
+                        navController.navigate("password_recovery") {
+                            launchSingleTop = true
+                        }
+                    },
+                    onDevicesClick = {
+                        navController.navigate("devices") {
+                            launchSingleTop = true
+                        }
+                    },
+                    onDeviceTransferClick = {
+                        navController.navigate("device_transfer") {
+                            launchSingleTop = true
+                        }
+                    },
+                    onDeleteAccountClick = {
+                        navController.navigate("delete_account") {
+                            launchSingleTop = true
+                        }
+                    }
+                )
+            }
+
+            composable("delete_account") {
+                DeleteAccountScreen(
+                    username = username,
+                    authViewModel = authViewModel,
+                    onBackClick = { handleBack() }
+                )
+            }
+
+            composable("change_password") {
+                ChangePasswordScreen(
+                    authViewModel = authViewModel,
+                    onBackClick = { handleBack() },
+                    onForgotPasswordClick = {
+                        navController.navigate("password_recovery") {
+                            launchSingleTop = true
+                        }
+                    }
+                )
+            }
+
+            composable("password_recovery") {
+                PasswordRecoveryScreen(
+                    authViewModel = authViewModel,
+                    onBackClick = { handleBack() }
+                )
+            }
+
+            composable("chat_preferences") {
+                ChatPreferencesScreen(
+                    onBackClick = { handleBack() },
+                    onThemeClick = {
+                        navController.navigate("color_palette?openWallpaper=false") {
+                            launchSingleTop = true
+                        }
+                    },
+                    onWallpaperClick = {
+                        navController.navigate("color_palette?openWallpaper=true") {
+                            launchSingleTop = true
+                        }
+                    },
+                )
+            }
+
+            composable(
+                route = "color_palette?openWallpaper={openWallpaper}",
+                arguments = listOf(
+                    navArgument("openWallpaper") {
+                        type = NavType.BoolType
+                        defaultValue = false
+                    }
+                ),
+            ) { entry ->
+                val openWallpaper = entry.arguments?.getBoolean("openWallpaper") ?: false
+                ColorPaletteScreen(
+                    onBackClick = { handleBack() },
+                    openWallpaperTab = openWallpaper,
+                )
+            }
+
+            composable("notification_settings") {
+                NotificationSettingsScreen(
+                    onBackClick = { handleBack() }
+                )
+            }
+
+            composable("storage_and_media") {
+                StorageAndMediaScreen(
+                    onBackClick = { handleBack() }
+                )
+            }
+
+            composable("chat_backup") {
+                ChatBackupScreen(
+                    uid = uid,
+                    onBackClick = { handleBack() }
                 )
             }
 
@@ -872,10 +1487,28 @@ fun InChatApp(
                 )
             }
 
+            composable("about") {
+                AboutScreen(
+                    onBackClick = { handleBack() }
+                )
+            }
+
             composable("device_transfer") {
                 DeviceTransferScreen(
                     uid = uid,
                     onBackClick = { handleBack() }
+                )
+            }
+
+            composable("devices") {
+                DevicesScreen(
+                    uid = uid,
+                    onBackClick = { handleBack() },
+                    onDeviceTransferClick = {
+                        navController.navigate("device_transfer") {
+                            launchSingleTop = true
+                        }
+                    },
                 )
             }
 
@@ -897,7 +1530,32 @@ fun InChatApp(
                     onBackClick = {
 
                         handleBack()
-                    }
+                    },
+
+                    onBlockedUsersClick = {
+                        navController.navigate("blocked_users") {
+                            launchSingleTop = true
+                        }
+                    },
+                )
+            }
+
+            composable(
+                "blocked_users"
+            ) {
+                BlockedUsersScreen(
+                    uid = uid,
+                    currentNickname = username,
+                    onBackClick = { handleBack() },
+                    onOpenPrivateChat = { targetUser ->
+                        dismissKeyboardBeforeOpeningConversation()
+                        val encodedName = Uri.encode(targetUser.username)
+                        navController.navigate(
+                            "chat/${targetUser.uid}?otherUserNickname=$encodedName"
+                        ) {
+                            launchSingleTop = true
+                        }
+                    },
                 )
             }
 
@@ -919,6 +1577,12 @@ fun InChatApp(
 
                             uriPattern =
                                 "https://inchat.app/user/{username}"
+                        },
+
+                        navDeepLink {
+
+                            uriPattern =
+                                "inchat://user/{username}"
                         }
                     ),
 
@@ -1033,6 +1697,14 @@ fun InChatApp(
                                 inclusive = true
                             }
                         }
+                    },
+                    onSavedMessagesClick = {
+                        dismissKeyboardBeforeOpeningConversation()
+                        navController.navigate("saved_messages") {
+                            popUpTo("new_message") {
+                                inclusive = true
+                            }
+                        }
                     }
                 )
             }
@@ -1079,12 +1751,16 @@ fun InChatApp(
 
             composable(
                 route =
-                    "group_chat/{chatId}",
+                    "group_chat/{chatId}?focusMessageId={focusMessageId}",
                 arguments =
                     listOf(
                         navArgument("chatId") {
                             type =
                                 NavType.StringType
+                        },
+                        navArgument("focusMessageId") {
+                            type = NavType.StringType
+                            defaultValue = ""
                         }
                     )
             ) { entry ->
@@ -1096,12 +1772,24 @@ fun InChatApp(
                         )
                         .orEmpty()
 
+                val focusMessageId =
+                    entry.arguments
+                        ?.getString("focusMessageId")
+                        .orEmpty()
+                        .ifBlank { null }
+
                 val groupChatViewModel:
                         GroupChatViewModel =
                     viewModel(
                         entry
                     )
 
+                CompositionLocalProvider(
+                    LocalAudioPlaybackSource provides AudioPlaybackSource(
+                        title = "Group voice note",
+                        chatRoute = "group_chat/$groupId",
+                    )
+                ) {
                 GroupChatScreen(
                     currentUserId =
                         uid,
@@ -1115,6 +1803,8 @@ fun InChatApp(
                     groupViewModel =
                         groupChatViewModel,
 
+                    initialFocusMessageId = focusMessageId,
+
                     onBackClick = {
                         handleBack()
                     },
@@ -1123,8 +1813,19 @@ fun InChatApp(
                         navController.navigate(
                             "group_info/" + groupId
                         )
+                    },
+
+                    onOpenPrivateChat = { targetUser ->
+                        dismissKeyboardBeforeOpeningConversation()
+                        val encodedName = Uri.encode(targetUser.username)
+                        navController.navigate(
+                            "chat/${targetUser.uid}?otherUserNickname=$encodedName"
+                        ) {
+                            launchSingleTop = true
+                        }
                     }
                 )
+                }
             }
 
             /*
@@ -1154,7 +1855,66 @@ fun InChatApp(
                     },
                     onGroupLeft = {
                         handleBackToHome()
-                    }
+                    },
+                    onOpenPrivateChat = { targetUser ->
+                        dismissKeyboardBeforeOpeningConversation()
+                        val encodedName = Uri.encode(targetUser.username)
+                        navController.navigate(
+                            "chat/${targetUser.uid}?otherUserNickname=$encodedName"
+                        ) {
+                            launchSingleTop = true
+                        }
+                    },
+                    onViewMoreMediaClick = { initialTab ->
+                        navController.navigate(
+                            "group_shared_media/$infoGroupId?initialTab=$initialTab"
+                        ) {
+                            launchSingleTop = true
+                        }
+                    },
+                    onJumpToMessage = { messageId ->
+                        val encodedMessageId = Uri.encode(messageId)
+                        navController.navigate(
+                            "group_chat/$infoGroupId?focusMessageId=$encodedMessageId"
+                        ) {
+                            popUpTo("home") { inclusive = false }
+                            launchSingleTop = true
+                        }
+                    },
+                )
+            }
+
+            composable(
+                route = "group_shared_media/{chatId}?initialTab={initialTab}",
+                arguments = listOf(
+                    navArgument("chatId") {
+                        type = NavType.StringType
+                    },
+                    navArgument("initialTab") {
+                        type = NavType.IntType
+                        defaultValue = 0
+                    },
+                ),
+            ) { entry ->
+                val mediaGroupId = entry.arguments?.getString("chatId").orEmpty()
+                val initialTab = entry.arguments?.getInt("initialTab") ?: 0
+                val mediaGroupViewModel: GroupChatViewModel = viewModel(entry)
+
+                GroupSharedMediaScreen(
+                    currentUserId = uid,
+                    groupId = mediaGroupId,
+                    initialTab = initialTab,
+                    groupViewModel = mediaGroupViewModel,
+                    onBackClick = { handleBack() },
+                    onJumpToMessage = { messageId ->
+                        val encodedMessageId = Uri.encode(messageId)
+                        navController.navigate(
+                            "group_chat/$mediaGroupId?focusMessageId=$encodedMessageId"
+                        ) {
+                            popUpTo("home") { inclusive = false }
+                            launchSingleTop = true
+                        }
+                    },
                 )
             }
 
@@ -1192,7 +1952,69 @@ fun InChatApp(
                     otherUserId = infoUserId,
                     otherUserNickname = infoUsername,
                     chatViewModel = infoChatViewModel,
-                    onBackClick = { handleBack() }
+                    onBackClick = { handleBack() },
+                    currentNickname = username,
+                    onViewMoreMediaClick = { initialTab ->
+                        val encodedName = Uri.encode(infoUsername)
+                        navController.navigate(
+                            "chat_shared_media/$infoUserId?otherUserNickname=$encodedName&initialTab=$initialTab"
+                        ) {
+                            launchSingleTop = true
+                        }
+                    },
+                    onJumpToMessage = { messageId ->
+                        val encodedName = Uri.encode(infoUsername)
+                        val encodedMessageId = Uri.encode(messageId)
+                        navController.navigate(
+                            "chat/$infoUserId?otherUserNickname=$encodedName&focusMessageId=$encodedMessageId"
+                        ) {
+                            popUpTo("home") { inclusive = false }
+                            launchSingleTop = true
+                        }
+                    },
+                )
+            }
+
+            composable(
+                route =
+                    "chat_shared_media/{otherUserId}" +
+                            "?otherUserNickname={otherUserNickname}&initialTab={initialTab}",
+                arguments = listOf(
+                    navArgument("otherUserId") {
+                        type = NavType.StringType
+                    },
+                    navArgument("otherUserNickname") {
+                        type = NavType.StringType
+                        defaultValue = ""
+                    },
+                    navArgument("initialTab") {
+                        type = NavType.IntType
+                        defaultValue = 0
+                    },
+                ),
+            ) { entry ->
+                val mediaUserId = entry.arguments?.getString("otherUserId").orEmpty()
+                val mediaUsername = entry.arguments?.getString("otherUserNickname").orEmpty()
+                val initialTab = entry.arguments?.getInt("initialTab") ?: 0
+                val mediaChatViewModel: ChatViewModel = viewModel(entry)
+
+                ChatSharedMediaScreen(
+                    currentUserId = uid,
+                    otherUserId = mediaUserId,
+                    otherUserNickname = mediaUsername,
+                    initialTab = initialTab,
+                    chatViewModel = mediaChatViewModel,
+                    onBackClick = { handleBack() },
+                    onJumpToMessage = { messageId ->
+                        val encodedName = Uri.encode(mediaUsername)
+                        val encodedMessageId = Uri.encode(messageId)
+                        navController.navigate(
+                            "chat/$mediaUserId?otherUserNickname=$encodedName&focusMessageId=$encodedMessageId"
+                        ) {
+                            popUpTo("home") { inclusive = false }
+                            launchSingleTop = true
+                        }
+                    },
                 )
             }
 
@@ -1206,7 +2028,7 @@ fun InChatApp(
 
                 route =
                     "chat/{otherUserId}" +
-                            "?otherUserNickname={otherUserNickname}",
+                            "?otherUserNickname={otherUserNickname}&focusMessageId={focusMessageId}",
 
                 arguments =
                     listOf(
@@ -1228,6 +2050,11 @@ fun InChatApp(
 
                             defaultValue =
                                 ""
+                        },
+
+                        navArgument("focusMessageId") {
+                            type = NavType.StringType
+                            defaultValue = ""
                         }
                     )
 
@@ -1249,12 +2076,25 @@ fun InChatApp(
                         )
                         .orEmpty()
 
+                val focusMessageId =
+                    chatBackStackEntry
+                        .arguments
+                        ?.getString("focusMessageId")
+                        .orEmpty()
+                        .ifBlank { null }
+
                 val chatViewModel:
                         ChatViewModel =
                     viewModel(
                         chatBackStackEntry
                     )
 
+                CompositionLocalProvider(
+                    LocalAudioPlaybackSource provides AudioPlaybackSource(
+                        title = otherUserNickname.ifBlank { "Voice message" },
+                        chatRoute = "chat/$otherUserId?otherUserNickname=${Uri.encode(otherUserNickname)}",
+                    )
+                ) {
                 ChatScreen(
 
                     currentUserId =
@@ -1272,6 +2112,8 @@ fun InChatApp(
                     chatViewModel =
                         chatViewModel,
 
+                    initialFocusMessageId = focusMessageId,
+
                     onBackClick = {
                         handleBack()
                     },
@@ -1287,10 +2129,79 @@ fun InChatApp(
                             "chat_info/${otherUserId}" +
                                     "?otherUserNickname=$encodedUsername"
                         )
-                    }
+                    },
+
+                    onOpenPrivateChat = { targetUser ->
+                        dismissKeyboardBeforeOpeningConversation()
+                        val encodedName = Uri.encode(targetUser.username)
+                        navController.navigate(
+                            "chat/${targetUser.uid}?otherUserNickname=$encodedName"
+                        ) {
+                            launchSingleTop = true
+                        }
+                    },
                 )
+                }
             }
         }
+        }
+
+        if (showRestoreBackupSheet) {
+            RestoreBackupPromptSheet(
+                uid = uid,
+                onDismiss = { showRestoreBackupSheet = false },
+                onRestoreComplete = {
+                    showRestoreBackupSheet = false
+                    android.widget.Toast.makeText(
+                        context,
+                        "Chat backup restored",
+                        android.widget.Toast.LENGTH_SHORT,
+                    ).show()
+                },
+            )
+        }
+
+        AnimatedVisibility(
+            visible = showGlobalAudioBar,
+            modifier = Modifier.align(Alignment.TopCenter),
+            enter = slideInVertically(
+                initialOffsetY = { -it },
+                animationSpec = InChatMotion.navigationOffsetSpring(),
+            ) + fadeIn(animationSpec = InChatMotion.effects(170)),
+            exit = slideOutVertically(
+                targetOffsetY = { -it },
+                animationSpec = InChatMotion.navigationOffsetSpring(),
+            ) + fadeOut(animationSpec = InChatMotion.effects(140)),
+        ) {
+            GlobalAudioPlaybackBar(
+                audioState = audioPlaybackState,
+                onOpenChat = { route ->
+                    dismissKeyboardBeforeOpeningConversation()
+                    navController.navigate(route) {
+                        launchSingleTop = true
+                    }
+                },
+            )
+        }
+
+        InAppNotificationBannerHost(
+            currentUserId = uid,
+            onBannerClick = { banner ->
+                dismissKeyboardBeforeOpeningConversation()
+                if (banner.isGroup) {
+                    navController.navigate("group_chat/${banner.chatId}") {
+                        launchSingleTop = true
+                    }
+                } else if (banner.otherUserId.isNotBlank()) {
+                    val encodedNickname = Uri.encode(banner.senderName)
+                    navController.navigate(
+                        "chat/${banner.otherUserId}?otherUserNickname=$encodedNickname"
+                    ) {
+                        launchSingleTop = true
+                    }
+                }
+            },
+        )
     }
 }
 
@@ -1339,6 +2250,14 @@ private fun MainTabPager(
         SearchViewModel =
         viewModel()
 
+    val userRepository = remember { UserRepository() }
+    val currentDisplayName by authViewModel.displayName.collectAsState()
+    var selectedSearchUser by remember { mutableStateOf<User?>(null) }
+
+    val isKeyboardVisible =
+        androidx.compose.foundation.layout.WindowInsets.ime
+            .getBottom(LocalDensity.current) > 0
+
     HorizontalPager(
 
         state =
@@ -1350,10 +2269,12 @@ private fun MainTabPager(
         // Selection mode is a focused inbox task; prevent tab swipes while
         // its navigation dock is intentionally collapsed.
         userScrollEnabled =
-            !homeSelectionMode,
+            !homeSelectionMode && !(pagerState.currentPage == 1 && isKeyboardVisible),
 
+        // Compose only the active tab at launch so opening a chat isn't
+        // competing with idle neighbor-tab work.
         beyondViewportPageCount =
-            1,
+            0,
 
         pageSpacing =
             0.dp
@@ -1385,13 +2306,19 @@ private fun MainTabPager(
                             navController.navigate(
                                 "group_chat/" +
                                         conversation.chatId
-                            )
+                            ) {
+                                launchSingleTop = true
+                            }
 
                         } else {
-
+                            val displayTitle = userRepository
+                                .getCachedUser(conversation.otherUserId)
+                                ?.let { u -> u.displayName.trim().ifBlank { u.username.trim().removePrefix("@") } }
+                                ?.takeIf(String::isNotBlank)
+                                ?: conversation.otherUsername.trim().removePrefix("@").ifBlank { "InChat user" }
                             val encodedUsername =
                                 Uri.encode(
-                                    conversation.otherUsername
+                                    displayTitle
                                 )
 
                             navController.navigate(
@@ -1399,16 +2326,47 @@ private fun MainTabPager(
                                         conversation.otherUserId +
                                         "?otherUserNickname=" +
                                         encodedUsername
-                            )
+                            ) {
+                                launchSingleTop = true
+                            }
+                        }
+                    },
+
+                    onMessageSearchResultClick = { result ->
+                        onBeforeConversationOpen()
+                        val conversation = result.conversation
+                        val encodedMessageId = Uri.encode(result.messageId)
+                        if (conversation.chatType == "group") {
+                            navController.navigate(
+                                "group_chat/${conversation.chatId}?focusMessageId=$encodedMessageId"
+                            ) {
+                                launchSingleTop = true
+                            }
+                        } else {
+                            val displayTitle = userRepository
+                                .getCachedUser(conversation.otherUserId)
+                                ?.let { u -> u.displayName.trim().ifBlank { u.username.trim().removePrefix("@") } }
+                                ?.takeIf(String::isNotBlank)
+                                ?: conversation.otherUsername.trim().removePrefix("@").ifBlank { "InChat user" }
+                            val encodedUsername = Uri.encode(displayTitle)
+                            navController.navigate(
+                                "chat/${conversation.otherUserId}?otherUserNickname=$encodedUsername&focusMessageId=$encodedMessageId"
+                            ) {
+                                launchSingleTop = true
+                            }
                         }
                     },
 
                     onNewMessageClick = {
-                        navController.navigate("new_message")
+                        navController.navigate("new_message") {
+                            launchSingleTop = true
+                        }
                     },
 
                     onCreateGroupClick = {
-                        navController.navigate("create_group")
+                        navController.navigate("create_group") {
+                            launchSingleTop = true
+                        }
                     },
 
                     homeSelectionMode = homeSelectionMode,
@@ -1429,22 +2387,8 @@ private fun MainTabPager(
                     searchFocusRequest =
                         searchFocusRequest,
 
-                    onUserClick = {
-                            user ->
-
-                        val encodedUsername =
-                            Uri.encode(
-                                user.username
-                            )
-
-                        navController.navigate(
-                            "profile?username=" +
-                                    encodedUsername +
-                                    "&uid=" +
-                                    Uri.encode(
-                                        user.uid
-                                    )
-                        )
+                    onUserClick = { user ->
+                        selectedSearchUser = user
                     }
                 )
             }
@@ -1493,159 +2437,221 @@ private fun MainTabPager(
                                 launchSingleTop =
                                     true
                             }
+                        },
+
+                        onCallHistoryClick = {
+
+                            navController.navigate(
+                                "call_history"
+                            ) {
+
+                                launchSingleTop =
+                                    true
+                            }
+                        },
+
+                        onBlockedUsersClick = {
+
+                            navController.navigate(
+                                "blocked_users"
+                            ) {
+
+                                launchSingleTop =
+                                    true
+                            }
+                        },
+
+                        onSavedMessagesClick = {
+
+                            navController.navigate(
+                                "saved_messages"
+                            ) {
+
+                                launchSingleTop =
+                                    true
+                            }
+                        },
+
+                        onOpenScheduledChat = { entry ->
+                            onBeforeConversationOpen()
+                            if (entry.isGroup) {
+                                navController.navigate(
+                                    "group_chat/${entry.chatId}"
+                                ) {
+                                    launchSingleTop = true
+                                }
+                            } else if (entry.otherUserId.isNotBlank()) {
+                                val encodedNickname = Uri.encode(entry.otherUserNickname)
+                                navController.navigate(
+                                    "chat/${entry.otherUserId}?otherUserNickname=$encodedNickname"
+                                ) {
+                                    launchSingleTop = true
+                                }
+                            }
                         }
                 )
             }
         }
     }
+
+    PublicProfileSheetHost(
+        target = selectedSearchUser?.let { PublicProfileTarget.ByUser(it) },
+        currentUserId = uid,
+        currentNickname = currentDisplayName.trim().ifBlank { username },
+        onStartChatClick = { resolvedUser ->
+            selectedSearchUser = null
+            onBeforeConversationOpen()
+            val displayTitle = resolvedUser.displayName.trim().ifBlank { resolvedUser.username }
+            val encodedUsername = Uri.encode(displayTitle)
+            navController.navigate(
+                "chat/${resolvedUser.uid}?otherUserNickname=$encodedUsername"
+            ) {
+                launchSingleTop = true
+            }
+        },
+        onDismiss = { selectedSearchUser = null },
+    )
 }
 
 /*
  * ============================================================
- * INCHAT BOTTOM NAVIGATION
+ * INCHAT BOTTOM NAVIGATION (EXPRESSIVE EXPANDING CAPSULE)
  * ============================================================
- *
- * A compact floating dock with three equal destinations.
- * HorizontalPager keeps its normal swipe gesture; the dock
- * itself uses ordinary taps only.
  */
+@OptIn(
+    androidx.compose.material3.ExperimentalMaterial3ExpressiveApi::class,
+    ExperimentalLayoutApi::class,
+)
 @Composable
 private fun InChatBottomBar(
     pagerState: PagerState,
     onPageSelected: (Int) -> Unit
 ) {
+    val barContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+    val activePillColor = MaterialTheme.colorScheme.primaryContainer
+    val activeContentColor = MaterialTheme.colorScheme.onPrimaryContainer
+    val inactiveCircleColor = MaterialTheme.colorScheme.surfaceContainerHighest
+    val inactiveIconColor = MaterialTheme.colorScheme.onSurfaceVariant
+    val spatialSpec = InChatMotion.tabSpring<Float>()
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 6.dp),
-        contentAlignment = Alignment.Center
+            .windowInsetsPadding(WindowInsets.navigationBarsIgnoringVisibility)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxWidth(0.86f)
-                .height(60.dp)
-                .clip(RoundedCornerShape(50.dp))
-                .background(MaterialTheme.colorScheme.surface)
-                .border(
-                    width = 0.8.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant,
-                    shape = RoundedCornerShape(50.dp)
-                )
-                .padding(4.dp)
+        Surface(
+            shape = CircleShape,
+            color = barContainerColor,
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
+            border = androidx.compose.foundation.BorderStroke(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outlineVariant,
+            ),
         ) {
-            // The indicator follows the pager's live position, so taps and
-            // finger swipes use the same continuous movement.
-            val slotWidth = maxWidth / bottomNavItems.size
-            val pagerPosition = (
-                pagerState.currentPage.toFloat() +
-                    pagerState.currentPageOffsetFraction
-                ).coerceIn(0f, bottomNavItems.lastIndex.toFloat())
-            val indicatorOffset = slotWidth * pagerPosition
-
-            Box(
-                modifier = Modifier
-                    .offset(x = indicatorOffset)
-                    .size(
-                        width = slotWidth,
-                        height = maxHeight
-                    )
-                    .clip(RoundedCornerShape(50.dp))
-                    .background(MaterialTheme.colorScheme.primaryContainer)
-            )
-
             Row(
-                modifier = Modifier.fillMaxSize(),
-                verticalAlignment = Alignment.CenterVertically
+                modifier = Modifier.padding(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
                 bottomNavItems.forEachIndexed { index, item ->
-                    val selectionProgress = (
-                        1f - kotlin.math.abs(pagerPosition - index.toFloat())
-                    ).coerceIn(0f, 1f)
-
-                    BottomNavigationItem(
-                        item = item,
-                        selectionProgress = selectionProgress,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxSize(),
-                        onClick = { onPageSelected(index) }
+                    val selected = pagerState.targetPage == index
+                    val progress by animateFloatAsState(
+                        targetValue = if (selected) 1f else 0f,
+                        animationSpec = spatialSpec,
+                        label = "bottomBarProgress_$index",
                     )
+                    val interactionSource = remember { MutableInteractionSource() }
+                    val isPressed by interactionSource.collectIsPressedAsState()
+                    val pressScale by animateFloatAsState(
+                        targetValue = if (isPressed) 0.94f else 1f,
+                        animationSpec = spatialSpec,
+                        label = "bottomBarPress_$index",
+                    )
+                    val expandedWidth = when (item.route) {
+                        "home" -> 112.dp
+                        "search" -> 120.dp
+                        else -> 116.dp
+                    }
+                    val itemWidth = lerpDp(48.dp, expandedWidth, progress)
+                    val itemBackground = lerp(inactiveCircleColor, activePillColor, progress)
+                    val itemContentColor = lerp(inactiveIconColor, activeContentColor, progress)
+                    val labelAlpha = ((progress - 0.25f) / 0.75f).coerceIn(0f, 1f)
+                    val effectsSpec = InChatMotion.effectsSpring<Float>()
+
+                    Box(
+                        modifier = Modifier
+                            .width(itemWidth)
+                            .height(48.dp)
+                            .graphicsLayer {
+                                scaleX = pressScale
+                                scaleY = pressScale
+                            }
+                            .clip(CircleShape)
+                            .background(itemBackground)
+                            .clickable(
+                                interactionSource = interactionSource,
+                                indication = null,
+                                onClick = { onPageSelected(index) },
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            AnimatedContent(
+                                targetState = selected,
+                                transitionSpec = {
+                                    (fadeIn(animationSpec = effectsSpec) +
+                                        scaleIn(
+                                            initialScale = 0.74f,
+                                            animationSpec = spatialSpec,
+                                        ))
+                                        .togetherWith(
+                                            fadeOut(animationSpec = effectsSpec) +
+                                                scaleOut(
+                                                    targetScale = 0.82f,
+                                                    animationSpec = effectsSpec,
+                                                )
+                                        )
+                                        .using(SizeTransform(clip = false))
+                                },
+                                label = "bottomBarIcon_$index",
+                            ) { isSelected ->
+                                Icon(
+                                    imageVector = if (isSelected) item.selectedIcon else item.unselectedIcon,
+                                    contentDescription = item.label,
+                                    tint = itemContentColor,
+                                    modifier = Modifier.size(if (isSelected) 22.dp else 21.dp),
+                                )
+                            }
+
+                            if (progress > 0.02f) {
+                                Spacer(Modifier.width((7f * progress).dp))
+                                Text(
+                                    text = item.label,
+                                    style = MaterialTheme.typography.labelLarge.copy(
+                                        fontFamily = GoogleSansFlex,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.1.sp,
+                                    ),
+                                    color = itemContentColor,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Clip,
+                                    modifier = Modifier.graphicsLayer {
+                                        alpha = labelAlpha
+                                        translationX = (1f - progress) * -6.dp.toPx()
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun BottomNavigationItem(
-    item: BottomNavItem,
-    selectionProgress: Float,
-    modifier: Modifier,
-    onClick: () -> Unit
-) {
-    val contentColor = lerp(
-        start = MaterialTheme.colorScheme.onSurfaceVariant,
-        stop = MaterialTheme.colorScheme.primary,
-        fraction = selectionProgress
-    )
-    val iconSize = 23f + (2f * selectionProgress)
-    val selected = selectionProgress >= 0.55f
-
-    Row(
-        modifier = modifier
-            .clip(RoundedCornerShape(40.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 3.dp),
-        horizontalArrangement = Arrangement.Center,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Box(
-            modifier = Modifier.size(34.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Crossfade(
-                targetState = selected,
-                animationSpec = InChatMotion.effects(125),
-                label = "bottomNavIcon"
-            ) { isSelected ->
-                Icon(
-                    imageVector = if (isSelected) item.selectedIcon else item.unselectedIcon,
-                    contentDescription = item.label,
-                    tint = contentColor,
-                    modifier = Modifier.size(iconSize.dp)
-                )
-            }
-        }
-
-        AnimatedVisibility(
-            visible = selected,
-            enter = fadeIn(animationSpec = InChatMotion.effects(155)) +
-                expandHorizontally(
-                    expandFrom = Alignment.Start,
-                    animationSpec = InChatMotion.contentSpring()
-                ),
-            exit = fadeOut(animationSpec = InChatMotion.effects(130)) +
-                shrinkHorizontally(
-                    shrinkTowards = Alignment.Start,
-                    animationSpec = InChatMotion.contentSpring()
-                )
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Spacer(Modifier.size(5.dp))
-                Text(
-                    text = item.label,
-                    style = MaterialTheme.typography.labelSmall.copy(
-                        fontFamily = GoogleSansFlex,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        letterSpacing = 0.1.sp
-                    ),
-                    color = MaterialTheme.colorScheme.onPrimaryContainer,
-                    maxLines = 1
-                )
             }
         }
     }

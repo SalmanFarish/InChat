@@ -57,7 +57,8 @@ class SearchViewModel : ViewModel() {
      */
     fun searchUser(
         currentUserId: String,
-        rawUsername: String
+        rawUsername: String,
+        immediate: Boolean = false
     ) {
 
         val username =
@@ -66,7 +67,8 @@ class SearchViewModel : ViewModel() {
                 .removePrefix("@")
 
         if (
-            username.isBlank()
+            username.isBlank() ||
+            currentUserId.isBlank()
         ) {
 
             clearSearch()
@@ -79,10 +81,13 @@ class SearchViewModel : ViewModel() {
         searchJob =
             viewModelScope.launch {
 
-                delay(220)
+                if (!immediate) {
+                    delay(220)
+                }
 
-                _searchState.value =
-                    UserSearchState.Loading
+                if (_searchState.value !is UserSearchState.Suggestions) {
+                    _searchState.value = UserSearchState.Loading
+                }
 
                 try {
 

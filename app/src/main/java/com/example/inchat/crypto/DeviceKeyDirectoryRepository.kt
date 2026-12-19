@@ -11,7 +11,10 @@ import com.google.firebase.database.DatabaseException
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ServerValue
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.tasks.await
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -57,6 +60,7 @@ internal class DeviceKeyDirectoryRepository(
             .child(bundle.deviceId)
             .setValue(bundle.toDirectoryMap())
             .await()
+        invalidateUserDevicesCache(uid)
 
         // Login-time token registration may have run before this Olm identity
         // existed. Refresh the device-specific token mapping as part of
@@ -142,9 +146,33 @@ internal class DeviceKeyDirectoryRepository(
         }
 
         val published = replenishAndPublishMyDevice(identityRepository)
+        // On a fresh installation (not an active Device Transfer), retire
+        // previous installations so stale deviceKeys entries do not stall
+        // 1:1 or group key-distribution ACK gates for contacts.
+        if (identityRepository.pendingIdentityTransfer() == null) {
+            currentDevices
+                .filter { it.deviceId != published.deviceId }
+                .forEach { staleDevice ->
+                    try {
+                        removeMyDevice(staleDevice.deviceId)
+                        Log.i(
+                            TAG,
+                            "Retired previous device ${staleDevice.deviceId} after fresh device publication.",
+                        )
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (cleanupError: Exception) {
+                        Log.w(
+                            TAG,
+                            "Could not retire previous device ${staleDevice.deviceId}.",
+                            cleanupError,
+                        )
+                    }
+                }
+        }
         // First-time publication is uncommon. Refresh once after publishing so
         // concurrent device additions are still included in the fan-out snapshot.
-        val refreshedDevices = getUserDevices(ownerUserId)
+        val refreshedDevices = getUserDevicesFresh(ownerUserId)
         require(auth.currentUser?.uid == ownerUserId) {
             "Authenticated account changed while refreshing the published device directory"
         }
@@ -181,8 +209,31 @@ internal class DeviceKeyDirectoryRepository(
         return bundle
     }
 
-    /** Read the public device directory for a user. Requires Firebase auth. */
+    /** Read the public device directory for a user, using a short TTL cache for rapid sends. */
     override suspend fun getUserDevices(uid: String): List<PublicDeviceKeyBundle> {
+        requireNotNull(auth.currentUser) { "Sign in before reading device identities" }
+        require(UID_REGEX.matches(uid)) { "User ID has an invalid format" }
+
+        val cacheKey = cacheKey(uid)
+        val now = System.currentTimeMillis()
+        sharedDeviceCache[cacheKey]?.let { entry ->
+            if (now - entry.fetchedAtMillis < DEVICE_CACHE_TTL_MILLIS) {
+                return entry.devices
+            }
+        }
+        val lock = sharedDeviceLocks.getOrPut(cacheKey) { Mutex() }
+        return lock.withLock {
+            val freshNow = System.currentTimeMillis()
+            sharedDeviceCache[cacheKey]?.let { entry ->
+                if (freshNow - entry.fetchedAtMillis < DEVICE_CACHE_TTL_MILLIS) {
+                    return@withLock entry.devices
+                }
+            }
+            getUserDevicesFresh(uid)
+        }
+    }
+
+    private suspend fun getUserDevicesFresh(uid: String): List<PublicDeviceKeyBundle> {
         requireNotNull(auth.currentUser) { "Sign in before reading device identities" }
         require(UID_REGEX.matches(uid)) { "User ID has an invalid format" }
 
@@ -192,9 +243,21 @@ internal class DeviceKeyDirectoryRepository(
             .get()
             .await()
 
-        return snapshot.children.mapNotNull { child ->
+        val devices = snapshot.children.mapNotNull { child ->
             parseDirectoryEntry(child)
         }.sortedBy { it.deviceId }
+        sharedDeviceCache[cacheKey(uid)] = CachedDeviceList(
+            devices = devices,
+            fetchedAtMillis = System.currentTimeMillis(),
+        )
+        return devices
+    }
+
+    private fun cacheKey(uid: String): String =
+        "${System.identityHashCode(database)}:$uid"
+
+    private fun invalidateUserDevicesCache(uid: String) {
+        sharedDeviceCache.remove(cacheKey(uid))
     }
 
     /** Update the activity timestamp for this installation without rewriting its keys. */
@@ -280,7 +343,7 @@ internal class DeviceKeyDirectoryRepository(
             if (!denied) throw error
 
             val freshDevices = try {
-                getUserDevices(targetUid)
+                getUserDevicesFresh(targetUid)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (refreshError: Exception) {
@@ -352,7 +415,7 @@ internal class DeviceKeyDirectoryRepository(
                 // The claim does not exist (or the target/device policy rejected
                 // the probe). Never treat an authorization failure as OTK collision.
                 val freshDevices = try {
-                    getUserDevices(targetUid)
+                    getUserDevicesFresh(targetUid)
                 } catch (refreshCancelled: CancellationException) {
                     throw refreshCancelled
                 } catch (refreshError: Exception) {
@@ -452,6 +515,7 @@ internal class DeviceKeyDirectoryRepository(
             .child(deviceId)
             .removeValue()
             .await()
+        invalidateUserDevicesCache(uid)
 
         // The device is already revoked, so no new encrypted push may be
         // addressed to it. Remove its private FCM registration as part of the
@@ -601,7 +665,15 @@ internal class DeviceKeyDirectoryRepository(
         "signature" to signature,
     )
 
+    private data class CachedDeviceList(
+        val devices: List<PublicDeviceKeyBundle>,
+        val fetchedAtMillis: Long,
+    )
+
     private companion object {
+        const val DEVICE_CACHE_TTL_MILLIS = 15_000L
+        val sharedDeviceCache = ConcurrentHashMap<String, CachedDeviceList>()
+        val sharedDeviceLocks = ConcurrentHashMap<String, Mutex>()
         const val CLAIMED_STATUS_FIELD = "claimed"
         const val TAG = "DeviceKeyDirectory"
         const val MAX_FCM_TOKEN_LENGTH = 4096

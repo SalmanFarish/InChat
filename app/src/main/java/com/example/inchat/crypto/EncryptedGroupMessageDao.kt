@@ -206,6 +206,18 @@ abstract class EncryptedGroupMessageDao {
 
     @Query(
         "DELETE FROM encrypted_group_messages " +
+            "WHERE ownerUserId = :ownerUserId AND groupId = :groupId " +
+            "AND sentAtMillis >= :enabledAtMs AND sentAtMillis < :cutoffMs"
+    )
+    abstract suspend fun deleteExpiredMessages(
+        ownerUserId: String,
+        groupId: String,
+        enabledAtMs: Long,
+        cutoffMs: Long,
+    ): Int
+
+    @Query(
+        "DELETE FROM encrypted_group_messages " +
             "WHERE ownerUserId = :ownerUserId AND groupId = :groupId"
     )
     abstract suspend fun deleteConversationForOwner(
@@ -222,6 +234,16 @@ abstract class EncryptedGroupMessageDao {
         ownerUserId: String,
         groupId: String,
     ): Flow<List<EncryptedGroupMessageEntity>>
+
+    @Query(
+        "SELECT * FROM encrypted_group_messages " +
+            "WHERE ownerUserId = :ownerUserId AND groupId = :groupId " +
+            "ORDER BY sentAtMillis DESC, messageId DESC LIMIT 1"
+    )
+    abstract fun observeLatestMessage(
+        ownerUserId: String,
+        groupId: String,
+    ): Flow<EncryptedGroupMessageEntity?>
 
     /** Durable local notification outbox for newly committed incoming group messages. */
     @Query("SELECT * FROM encrypted_group_messages WHERE ownerUserId = :ownerUserId AND notificationPending = 1 ORDER BY sentAtMillis ASC, messageId ASC LIMIT :limit")
@@ -245,6 +267,16 @@ abstract class EncryptedGroupMessageDao {
         groupId: String,
         messageId: String,
     ): EncryptedGroupMessageEntity?
+
+    @Query(
+        "SELECT * FROM encrypted_group_messages " +
+            "WHERE ownerUserId = :ownerUserId " +
+            "ORDER BY sentAtMillis DESC, messageId DESC LIMIT :limit"
+    )
+    abstract suspend fun getRecentMessagesForOwner(
+        ownerUserId: String,
+        limit: Int = 250,
+    ): List<EncryptedGroupMessageEntity>
 
     @Query(
         "SELECT EXISTS(SELECT 1 FROM encrypted_group_message_receipts " +

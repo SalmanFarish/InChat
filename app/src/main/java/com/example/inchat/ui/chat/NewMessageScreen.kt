@@ -13,18 +13,17 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Person
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material.icons.outlined.BookmarkBorder
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -33,6 +32,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -47,8 +47,13 @@ import androidx.compose.ui.unit.sp
 import com.example.inchat.data.model.Conversation
 import com.example.inchat.data.model.User
 import com.example.inchat.data.repository.ChatRepository
+import com.example.inchat.data.repository.ModerationRepository
 import com.example.inchat.data.repository.UserRepository
+import com.example.inchat.ui.components.InChatExpressiveBackButton
+import com.example.inchat.ui.components.InChatLoadingIndicator
 import com.example.inchat.ui.profile.InChatProfileAvatar
+import com.example.inchat.ui.profile.ProfilePhotoCache
+import com.example.inchat.ui.theme.GoogleSansFlex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -66,13 +71,27 @@ import kotlinx.coroutines.withContext
 fun NewMessageScreen(
     currentUserId: String,
     onBackClick: () -> Unit,
-    onUserClick: (User) -> Unit
+    onUserClick: (User) -> Unit,
+    onSavedMessagesClick: (() -> Unit)? = null
 ) {
     val userRepository = remember { UserRepository() }
     val chatRepository = remember { ChatRepository() }
+    val moderationRepository = remember { ModerationRepository() }
+    val blockedUsers by remember(currentUserId) {
+        moderationRepository.getBlockedUsersFlow(currentUserId)
+    }.collectAsState(initial = emptyList())
+    val blockedUserIds = remember(blockedUsers) {
+        blockedUsers.mapTo(HashSet()) { it.uid }
+    }
     var query by rememberSaveable { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<User>>(emptyList()) }
-    var recentUsers by remember { mutableStateOf<List<User>>(emptyList()) }
+    var rawResults by remember { mutableStateOf<List<User>>(emptyList()) }
+    var rawRecentUsers by remember { mutableStateOf<List<User>>(emptyList()) }
+    val results = remember(rawResults, blockedUserIds) {
+        rawResults.filterNot { it.uid in blockedUserIds }
+    }
+    val recentUsers = remember(rawRecentUsers, blockedUserIds) {
+        rawRecentUsers.filterNot { it.uid in blockedUserIds }
+    }
     var isLoadingRecentUsers by remember { mutableStateOf(true) }
     var isSearching by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
@@ -80,29 +99,31 @@ fun NewMessageScreen(
     LaunchedEffect(query, currentUserId) {
         val cleanQuery = query.trim().removePrefix("@")
         if (cleanQuery.isBlank()) {
-            results = emptyList()
+            rawResults = emptyList()
             searchError = null
             isSearching = false
             return@LaunchedEffect
         }
 
-        results = emptyList()
+        rawResults = emptyList()
         searchError = null
         isSearching = true
         delay(240)
 
         try {
-            results = withContext(Dispatchers.IO) {
-                userRepository.searchUsersByUsernamePrefix(
+            rawResults = withContext(Dispatchers.IO) {
+                val found = userRepository.searchUsersByUsernamePrefix(
                     prefix = cleanQuery,
                     currentUserId = currentUserId,
                     limit = 20
                 )
+                ProfilePhotoCache.prewarmCacheForIds(found.map { it.uid })
+                found
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            searchError = "Couldn't search right now. Please try again."
+            searchError = "Could not search right now. Please try again."
         }
 
         isSearching = false
@@ -133,12 +154,21 @@ fun NewMessageScreen(
             }
             .distinctUntilChanged()
             .catch {
-                recentUsers = emptyList()
+                rawRecentUsers = emptyList()
                 isLoadingRecentUsers = false
             }
             .collectLatest { recentConversations ->
-                recentUsers = coroutineScope {
-                    recentConversations.map { conversation ->
+                val targetIds = recentConversations.map { it.otherUserId }
+                val cachedList = targetIds.mapNotNull { uid -> userRepository.getCachedUser(uid) }
+                if (cachedList.isNotEmpty() && rawRecentUsers.isEmpty()) {
+                    rawRecentUsers = cachedList
+                    isLoadingRecentUsers = false
+                }
+                rawRecentUsers = coroutineScope {
+                    val photoJob = async(Dispatchers.IO) {
+                        ProfilePhotoCache.prewarmCacheForIds(targetIds)
+                    }
+                    val fetched = recentConversations.map { conversation ->
                         async(Dispatchers.IO) {
                             userRepository.getUserByIdFast(conversation.otherUserId)
                                 ?: User(
@@ -147,6 +177,8 @@ fun NewMessageScreen(
                                 )
                         }
                     }.awaitAll()
+                    photoJob.await()
+                    fetched
                 }
                 isLoadingRecentUsers = false
             }
@@ -159,16 +191,13 @@ fun NewMessageScreen(
                 title = {
                     Text(
                         text = "New message",
-                        fontWeight = FontWeight.Normal
+                        fontFamily = GoogleSansFlex,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBackClick) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back"
-                        )
-                    }
+                    InChatExpressiveBackButton(onClick = onBackClick)
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
@@ -180,6 +209,7 @@ fun NewMessageScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .imePadding()
         ) {
             CompactSearchField(
                 value = query,
@@ -191,6 +221,52 @@ fun NewMessageScreen(
                 onClear = { query = "" }
             )
 
+            if (query.isBlank() && onSavedMessagesClick != null) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onSavedMessagesClick)
+                        .padding(horizontal = 18.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Surface(
+                        modifier = Modifier.size(48.dp),
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Outlined.BookmarkBorder,
+                                contentDescription = "Saved Messages",
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.size(23.dp)
+                            )
+                        }
+                    }
+
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = 12.dp)
+                    ) {
+                        Text(
+                            text = "Saved Messages",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "Your personal notes & forwarded messages",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
             when {
                 isSearching -> {
                     Box(
@@ -199,10 +275,7 @@ fun NewMessageScreen(
                             .padding(top = 42.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(24.dp),
-                            strokeWidth = 2.dp
-                        )
+                        InChatLoadingIndicator(size = 24.dp)
                     }
                 }
 
@@ -224,10 +297,7 @@ fun NewMessageScreen(
                             .padding(top = 42.dp),
                         contentAlignment = Alignment.Center
                     ) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(24.dp),
-                            strokeWidth = 2.dp
-                        )
+                        InChatLoadingIndicator(size = 24.dp)
                     }
                 }
 
@@ -262,6 +332,7 @@ fun NewMessageScreen(
                         ) { user ->
                             NewMessageUserRow(
                                 user = user,
+                                userRepository = userRepository,
                                 onClick = { onUserClick(user) },
                                 itemModifier = Modifier.animateItem(
                                     fadeInSpec = InChatMotion.effects(180),
@@ -295,6 +366,7 @@ fun NewMessageScreen(
                         ) { user ->
                             NewMessageUserRow(
                                 user = user,
+                                userRepository = userRepository,
                                 onClick = { onUserClick(user) },
                                 itemModifier = Modifier.animateItem(
                                     fadeInSpec = InChatMotion.effects(180),
@@ -313,9 +385,22 @@ fun NewMessageScreen(
 @Composable
 private fun NewMessageUserRow(
     user: User,
+    userRepository: UserRepository,
     onClick: () -> Unit,
     itemModifier: Modifier = Modifier
 ) {
+    val liveUser by remember(user.uid, userRepository) {
+        userRepository.observeUser(user.uid)
+    }.collectAsState(initial = userRepository.getCachedUser(user.uid) ?: user)
+    val displayUser = liveUser ?: user
+
+    val cleanUsername = displayUser.username.trim().removePrefix("@")
+    val primaryLabel = displayUser.displayName
+        .trim()
+        .ifBlank { cleanUsername }
+        .ifBlank { "InChat user" }
+    val secondaryLabel = if (cleanUsername.isNotBlank()) "@$cleanUsername" else "InChat user"
+
     Row(
         modifier = itemModifier
             .fillMaxWidth()
@@ -324,8 +409,8 @@ private fun NewMessageUserRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         InChatProfileAvatar(
-            profilePhotoUrl = user.profilePhotoData.ifBlank {
-                user.profilePhotoUrl
+            profilePhotoUrl = displayUser.profilePhotoData.ifBlank {
+                displayUser.profilePhotoUrl
             },
             modifier = Modifier.size(48.dp),
             iconSize = 25.dp,
@@ -338,14 +423,14 @@ private fun NewMessageUserRow(
                 .padding(start = 12.dp)
         ) {
             Text(
-                text = user.displayName.ifBlank { user.username },
+                text = primaryLabel,
                 style = MaterialTheme.typography.bodyLarge,
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = "@${user.username}",
+                text = secondaryLabel,
                 style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,

@@ -17,18 +17,23 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material.icons.outlined.Info
-import com.example.inchat.ui.components.InChatActionDialog
+import androidx.compose.material.icons.outlined.Key
+import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.VisibilityOff
+import com.example.inchat.ui.components.InChatLoadingIndicator
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -36,17 +41,24 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -54,35 +66,90 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.inchat.ui.theme.GoogleSansFlex
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.Locale
 
 private enum class AuthMode {
     Login,
-    Register,
-    Recover
+    Register
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun LoginScreen(
-    authViewModel: AuthViewModel
+    authViewModel: AuthViewModel,
+    onForgotPasswordClick: (String) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
+    val haptics = LocalHapticFeedback.current
     val keyboardController = LocalSoftwareKeyboardController.current
     val coroutineScope = rememberCoroutineScope()
     val scrollState = rememberScrollState()
 
-    var mode by remember { mutableStateOf(AuthMode.Login) }
+    var mode by rememberSaveable { mutableStateOf(AuthMode.Login) }
     var emailInput by remember { mutableStateOf("") }
     var usernameInput by remember { mutableStateOf("") }
+    var usernameInvalidHint by remember { mutableStateOf<String?>(null) }
     var passwordInput by remember { mutableStateOf("") }
     var passwordVisible by remember { mutableStateOf(false) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
-    var successMessage by remember { mutableStateOf<String?>(null) }
     var isLoading by remember { mutableStateOf(false) }
+
+    LaunchedEffect(usernameInvalidHint) {
+        if (usernameInvalidHint != null) {
+            delay(2_200L)
+            usernameInvalidHint = null
+        }
+    }
 
     fun clearMessages() {
         errorMessage = null
-        successMessage = null
+    }
+
+    fun submitAuth() {
+        if (isLoading) return
+        focusManager.clearFocus()
+        keyboardController?.hide()
+        if (emailInput.isBlank() || passwordInput.isBlank()) {
+            errorMessage = if (mode == AuthMode.Login) {
+                "Enter your email or username and password."
+            } else {
+                "Enter your email address and password."
+            }
+            return
+        }
+
+        if (
+            mode == AuthMode.Register &&
+            usernameInput.isBlank()
+        ) {
+            errorMessage = "Choose a username."
+            return
+        }
+
+        isLoading = true
+        errorMessage = null
+
+        if (mode == AuthMode.Login) {
+            authViewModel.login(
+                rawEmail = emailInput,
+                password = passwordInput
+            ) { error ->
+                isLoading = false
+                errorMessage = error
+            }
+        } else {
+            authViewModel.register(
+                rawEmail = emailInput,
+                rawUsername = usernameInput,
+                password = passwordInput
+            ) { error ->
+                isLoading = false
+                errorMessage = error
+            }
+        }
     }
 
     Surface(
@@ -96,11 +163,11 @@ fun LoginScreen(
                 .imePadding()
                 .verticalScroll(scrollState)
                 .padding(horizontal = 24.dp)
-                .padding(top = 30.dp, bottom = 28.dp),
+                .padding(top = 32.dp, bottom = 28.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center
         ) {
-            Spacer(Modifier.height(18.dp))
+            Spacer(Modifier.height(16.dp))
 
             Column(
                 modifier = Modifier.fillMaxWidth(),
@@ -108,9 +175,8 @@ fun LoginScreen(
             ) {
                 Text(
                     text = when (mode) {
-                        AuthMode.Login -> "Welcome back"
+                        AuthMode.Login -> "Sign in to InChat"
                         AuthMode.Register -> "Create account"
-                        AuthMode.Recover -> "Reset password"
                     },
                     style = MaterialTheme.typography.headlineMedium.copy(
                         fontSize = 29.sp,
@@ -120,38 +186,36 @@ fun LoginScreen(
                     color = MaterialTheme.colorScheme.onBackground
                 )
 
-                Spacer(Modifier.height(7.dp))
+                Spacer(Modifier.height(8.dp))
 
                 Text(
                     text = when (mode) {
                         AuthMode.Login ->
                             "Sign in to continue your conversations."
                         AuthMode.Register ->
-                            "A real email, a username, and a password are all you need."
-                        AuthMode.Recover ->
-                            "Enter the email address connected to your InChat password."
+                            "Enter a valid email address, username, and password to create your account."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
 
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(24.dp))
 
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
                     .border(
-                        width = 0.8.dp,
-                        color = MaterialTheme.colorScheme.outlineVariant,
-                        shape = RoundedCornerShape(22.dp)
+                        width = 1.dp,
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                        shape = RoundedCornerShape(24.dp)
                     ),
-                shape = RoundedCornerShape(22.dp),
-                color = MaterialTheme.colorScheme.surface
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerLow
             ) {
                 Column(
-                    modifier = Modifier.padding(18.dp),
-                    verticalArrangement = Arrangement.spacedBy(13.dp)
+                    modifier = Modifier.padding(20.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     OutlinedTextField(
                         colors = inChatOutlinedTextFieldColors(),
@@ -163,30 +227,85 @@ fun LoginScreen(
                         modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
                         enabled = !isLoading,
-                        label = { Text("Email address") },
-                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                            keyboardType = KeyboardType.Email
-                        )
+                        label = {
+                            Text(
+                                if (mode == AuthMode.Login) "Email or username" else "Email address"
+                            )
+                        },
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = KeyboardType.Email,
+                            imeAction = ImeAction.Next,
+                        ),
+                        keyboardActions = KeyboardActions(
+                            onNext = { focusManager.moveFocus(FocusDirection.Down) },
+                        ),
+                        shape = RoundedCornerShape(14.dp)
                     )
 
                     if (mode == AuthMode.Register) {
                         OutlinedTextField(
-                        colors = inChatOutlinedTextFieldColors(),
+                            colors = inChatOutlinedTextFieldColors(),
                             value = usernameInput,
-                            onValueChange = {
-                                usernameInput = it
+                            onValueChange = { raw ->
+                                val stripped = raw.removePrefix("@").lowercase(Locale.ROOT)
+                                val hasInvalid = stripped.any {
+                                    it !in 'a'..'z' && it !in '0'..'9' && it != '_' && it != '.'
+                                }
+                                if (hasInvalid) {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    usernameInvalidHint = if (stripped.contains(' ')) {
+                                        "No spaces in usernames"
+                                    } else {
+                                        "Only letters, numbers, _ and . are allowed"
+                                    }
+                                } else {
+                                    usernameInvalidHint = null
+                                }
+                                usernameInput = stripped
+                                    .filter { it in 'a'..'z' || it in '0'..'9' || it == '_' || it == '.' }
+                                    .take(20)
                                 errorMessage = null
                             },
                             modifier = Modifier.fillMaxWidth(),
                             singleLine = true,
                             enabled = !isLoading,
-                            label = { Text("Choose a username") }
+                            isError = usernameInvalidHint != null,
+                            label = { Text("Choose a username") },
+                            supportingText = {
+                                Row(modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        text = when {
+                                            usernameInvalidHint != null -> usernameInvalidHint.orEmpty()
+                                            usernameInput.length in 1..2 -> "At least 3 characters"
+                                            else -> "3–20 characters: a–z, 0–9, _ or ."
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                        color = if (usernameInvalidHint != null) {
+                                            MaterialTheme.colorScheme.error
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                    Text(
+                                        text = "${usernameInput.length}/20",
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            },
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Ascii,
+                                autoCorrectEnabled = false,
+                                imeAction = ImeAction.Next,
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onNext = { focusManager.moveFocus(FocusDirection.Down) },
+                            ),
+                            shape = RoundedCornerShape(14.dp)
                         )
                     }
 
-                    if (mode != AuthMode.Recover) {
                         OutlinedTextField(
-                        colors = inChatOutlinedTextFieldColors(),
+                            colors = inChatOutlinedTextFieldColors(),
                             value = passwordInput,
                             onValueChange = {
                                 passwordInput = it
@@ -206,13 +325,14 @@ fun LoginScreen(
                                     onClick = {
                                         passwordVisible = !passwordVisible
                                     },
-                                    enabled = !isLoading
+                                    enabled = !isLoading,
+                                    shapes = IconButtonDefaults.shapes(),
                                 ) {
                                     Icon(
                                         imageVector = if (passwordVisible) {
-                                            Icons.Default.VisibilityOff
+                                            Icons.Outlined.VisibilityOff
                                         } else {
-                                            Icons.Default.Visibility
+                                            Icons.Outlined.Visibility
                                         },
                                         contentDescription = if (passwordVisible) {
                                             "Hide password"
@@ -223,9 +343,14 @@ fun LoginScreen(
                                     )
                                 }
                             },
-                            keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                                keyboardType = KeyboardType.Password
-                            )
+                            keyboardOptions = KeyboardOptions(
+                                keyboardType = KeyboardType.Password,
+                                imeAction = ImeAction.Done,
+                            ),
+                            keyboardActions = KeyboardActions(
+                                onDone = { submitAuth() },
+                            ),
+                            shape = RoundedCornerShape(14.dp)
                         )
 
                         if (mode == AuthMode.Login) {
@@ -235,10 +360,10 @@ fun LoginScreen(
                             ) {
                                 TextButton(
                                     onClick = {
-                                        mode = AuthMode.Recover
                                         clearMessages()
                                         passwordInput = ""
                                         passwordVisible = false
+                                        onForgotPasswordClick(emailInput.trim())
                                     },
                                     enabled = !isLoading
                                 ) {
@@ -250,15 +375,6 @@ fun LoginScreen(
                                 }
                             }
                         }
-                    }
-
-                    if (mode == AuthMode.Recover) {
-                        Text(
-                            text = "Google sign-in accounts do not have an InChat password to reset. Return to sign in and choose Continue with Google.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
 
                     if (errorMessage != null) {
                         Text(
@@ -271,111 +387,33 @@ fun LoginScreen(
                     }
 
                     Button(
-                        onClick = {
-                            when (mode) {
-                                AuthMode.Recover -> {
-                                    if (emailInput.isBlank()) {
-                                        errorMessage = "Enter your email address."
-                                        return@Button
-                                    }
-
-                                    isLoading = true
-                                    errorMessage = null
-                                    authViewModel.sendPasswordResetEmail(emailInput) { success, message ->
-                                        isLoading = false
-                                        if (success) {
-                                            keyboardController?.hide()
-                                            successMessage = message
-                                            mode = AuthMode.Login
-                                        } else {
-                                            errorMessage = message
-                                                ?: "Could not send the reset email. Please try again."
-                                        }
-                                    }
-                                }
-
-                                AuthMode.Login,
-                                AuthMode.Register -> {
-                                    if (emailInput.isBlank() || passwordInput.isBlank()) {
-                                        errorMessage = "Enter your email address and password."
-                                        return@Button
-                                    }
-
-                                    if (
-                                        mode == AuthMode.Register &&
-                                        usernameInput.isBlank()
-                                    ) {
-                                        errorMessage = "Choose a username."
-                                        return@Button
-                                    }
-
-                                    isLoading = true
-                                    errorMessage = null
-                                    successMessage = null
-
-                                    if (mode == AuthMode.Login) {
-                                        authViewModel.login(
-                                            rawEmail = emailInput,
-                                            password = passwordInput
-                                        ) { error ->
-                                            isLoading = false
-                                            errorMessage = error
-                                        }
-                                    } else {
-                                        authViewModel.register(
-                                            rawEmail = emailInput,
-                                            rawUsername = usernameInput,
-                                            password = passwordInput
-                                        ) { error ->
-                                            isLoading = false
-                                            errorMessage = error
-                                        }
-                                    }
-                                }
-                            }
-                        },
+                        onClick = { submitAuth() },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(52.dp),
                         enabled = !isLoading,
-                        shape = RoundedCornerShape(14.dp)
+                        shapes = ButtonDefaults.shapes()
                     ) {
                         if (isLoading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(21.dp),
+                            InChatLoadingIndicator(
+                                size = 21.dp,
                                 color = MaterialTheme.colorScheme.onPrimary,
-                                strokeWidth = 2.dp
                             )
                         } else {
                             Text(
                                 text = when (mode) {
                                     AuthMode.Login -> "Log in"
                                     AuthMode.Register -> "Create account"
-                                    AuthMode.Recover -> "Send reset link"
                                 },
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Medium
                             )
                         }
                     }
-
-                    if (mode == AuthMode.Recover) {
-                        TextButton(
-                            onClick = {
-                                mode = AuthMode.Login
-                                clearMessages()
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                            enabled = !isLoading
-                        ) {
-                            Text("Back to log in")
-                        }
-                    }
                 }
             }
 
-            if (mode != AuthMode.Recover) {
-                Spacer(Modifier.height(21.dp))
+            Spacer(Modifier.height(21.dp))
 
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -441,7 +479,7 @@ fun LoginScreen(
                         .fillMaxWidth()
                         .height(52.dp),
                     enabled = !isLoading,
-                    shape = RoundedCornerShape(14.dp),
+                    shapes = ButtonDefaults.shapes(),
                     border = BorderStroke(
                         width = 0.9.dp,
                         color = MaterialTheme.colorScheme.outline
@@ -453,6 +491,54 @@ fun LoginScreen(
                         fontWeight = FontWeight.Medium,
                         color = MaterialTheme.colorScheme.onSurface
                     )
+                }
+
+                if (mode == AuthMode.Login) {
+                    Spacer(Modifier.height(10.dp))
+
+                    OutlinedButton(
+                        onClick = {
+                            if (!isLoading) {
+                                isLoading = true
+                                errorMessage = null
+                                coroutineScope.launch {
+                                    try {
+                                        val customToken = PasskeyHelper.signInWithPasskey(context)
+                                        authViewModel.signInWithPasskeyCustomToken(customToken) { error ->
+                                            isLoading = false
+                                            errorMessage = error
+                                        }
+                                    } catch (e: Exception) {
+                                        isLoading = false
+                                        errorMessage = e.message ?: "Passkey sign-in failed. Please try again."
+                                    }
+                                }
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(52.dp),
+                        enabled = !isLoading,
+                        shapes = ButtonDefaults.shapes(),
+                        border = BorderStroke(
+                            width = 0.9.dp,
+                            color = MaterialTheme.colorScheme.outline
+                        )
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Key,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = "Sign in with passkey",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
                 }
 
                 Spacer(Modifier.height(13.dp))
@@ -472,42 +558,14 @@ fun LoginScreen(
                 ) {
                     Text(
                         text = if (mode == AuthMode.Login) {
-                            "New here? Create an account"
+                            "New to InChat? Create an account"
                         } else {
-                            "Already have an account? Log in"
+                            "Already have an account? Sign in"
                         },
                         color = MaterialTheme.colorScheme.primary,
                         fontWeight = FontWeight.Medium
                     )
                 }
-            }
-
-            Spacer(Modifier.height(18.dp))
-
-            Text(
-                text = "Your conversations, all in one place.",
-                style = MaterialTheme.typography.labelSmall.copy(
-                    fontFamily = GoogleSansFlex,
-                    fontSize = 11.sp,
-                    letterSpacing = 0.sp
-                ),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center
-            )
         }
-    }
-
-    successMessage?.let { message ->
-        InChatActionDialog(
-            title = "Check your email",
-            description = message,
-            titleIcon = Icons.Outlined.Info,
-            confirmLabel = "OK",
-            confirmIcon = Icons.Outlined.Info,
-            confirmDestructive = false,
-            showCancel = false,
-            onConfirm = { successMessage = null },
-            onDismiss = { successMessage = null }
-        )
     }
 }

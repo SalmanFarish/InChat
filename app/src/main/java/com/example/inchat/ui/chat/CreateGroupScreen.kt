@@ -1,10 +1,12 @@
 package com.example.inchat.ui.chat
 
 import com.example.inchat.ui.components.CompactSearchField
-import com.example.inchat.ui.components.inChatOutlinedTextFieldColors
 import com.example.inchat.ui.theme.InChatMotion
 
+import android.graphics.BitmapFactory
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,19 +30,28 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GroupAdd
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.example.inchat.ui.profile.ProfilePhotoScreen
 import com.example.inchat.data.model.Conversation
 import com.example.inchat.data.repository.ChatRepository
 import androidx.compose.material3.Scaffold
@@ -50,6 +61,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -65,8 +77,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.inchat.data.model.User
 import com.example.inchat.data.repository.GroupChatRepository
+import com.example.inchat.data.repository.ModerationRepository
 import com.example.inchat.data.repository.UserRepository
+import com.example.inchat.ui.components.InChatExpressiveBackButton
+import com.example.inchat.ui.components.InChatLoadingIndicator
 import com.example.inchat.ui.profile.InChatProfileAvatar
+import com.example.inchat.ui.profile.ProfilePhotoCache
+import com.example.inchat.ui.theme.GoogleSansFlex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -79,7 +96,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun CreateGroupScreen(
     currentUserId: String,
@@ -89,18 +106,33 @@ fun CreateGroupScreen(
     val userRepository = remember { UserRepository() }
     val chatRepository = remember { ChatRepository() }
     val groupRepository = remember { GroupChatRepository() }
+    val moderationRepository = remember { ModerationRepository() }
+    val blockedUsers by remember(currentUserId) {
+        moderationRepository.getBlockedUsersFlow(currentUserId)
+    }.collectAsState(initial = emptyList())
+    val blockedUserIds = remember(blockedUsers) {
+        blockedUsers.mapTo(HashSet()) { it.uid }
+    }
 
     var showDetailsStep by rememberSaveable { mutableStateOf(false) }
     var groupName by rememberSaveable { mutableStateOf("") }
     var query by rememberSaveable { mutableStateOf("") }
-    var results by remember { mutableStateOf<List<User>>(emptyList()) }
-    var recentUsers by remember { mutableStateOf<List<User>>(emptyList()) }
+    var rawResults by remember { mutableStateOf<List<User>>(emptyList()) }
+    var rawRecentUsers by remember { mutableStateOf<List<User>>(emptyList()) }
+    val results = remember(rawResults, blockedUserIds) {
+        rawResults.filterNot { it.uid in blockedUserIds }
+    }
+    val recentUsers = remember(rawRecentUsers, blockedUserIds) {
+        rawRecentUsers.filterNot { it.uid in blockedUserIds }
+    }
     var isLoadingRecentUsers by remember { mutableStateOf(true) }
     val selectedUsers = remember { mutableStateListOf<User>() }
     var isSearching by remember { mutableStateOf(false) }
     var isCreating by remember { mutableStateOf(false) }
     var searchError by remember { mutableStateOf<String?>(null) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
+    var groupPhotoBytes by remember { mutableStateOf<ByteArray?>(null) }
+    var showGroupPhotoEditor by remember { mutableStateOf(false) }
 
     BackHandler(enabled = showDetailsStep && !isCreating) {
         showDetailsStep = false
@@ -115,24 +147,26 @@ fun CreateGroupScreen(
 
         val cleanQuery = query.trim().removePrefix("@")
         if (cleanQuery.isBlank()) {
-            results = emptyList()
+            rawResults = emptyList()
             searchError = null
             isSearching = false
             return@LaunchedEffect
         }
 
-        results = emptyList()
+        rawResults = emptyList()
         searchError = null
         isSearching = true
         delay(240)
 
         try {
-            results = withContext(Dispatchers.IO) {
-                userRepository.searchUsersByUsernamePrefix(
+            rawResults = withContext(Dispatchers.IO) {
+                val found = userRepository.searchUsersByUsernamePrefix(
                     prefix = cleanQuery,
                     currentUserId = currentUserId,
                     limit = 20
                 )
+                ProfilePhotoCache.prewarmCacheForIds(found.map { it.uid })
+                found
             }
         } catch (cancelled: CancellationException) {
             throw cancelled
@@ -169,12 +203,21 @@ fun CreateGroupScreen(
             }
             .distinctUntilChanged()
             .catch {
-                recentUsers = emptyList()
+                rawRecentUsers = emptyList()
                 isLoadingRecentUsers = false
             }
             .collectLatest { recentConversations ->
+                val targetIds = recentConversations.map { it.otherUserId }
+                val cachedList = targetIds.mapNotNull { uid -> userRepository.getCachedUser(uid) }
+                if (cachedList.isNotEmpty() && rawRecentUsers.isEmpty()) {
+                    rawRecentUsers = cachedList
+                    isLoadingRecentUsers = false
+                }
                 val resolvedUsers = coroutineScope {
-                    recentConversations.map { conversation ->
+                    val photoJob = async(Dispatchers.IO) {
+                        ProfilePhotoCache.prewarmCacheForIds(targetIds)
+                    }
+                    val fetched = recentConversations.map { conversation ->
                         async(Dispatchers.IO) {
                             userRepository.getUserByIdFast(conversation.otherUserId)
                                 ?: User(
@@ -183,8 +226,10 @@ fun CreateGroupScreen(
                                 )
                         }
                     }.awaitAll()
+                    photoJob.await()
+                    fetched
                 }
-                recentUsers = resolvedUsers
+                rawRecentUsers = resolvedUsers
                 isLoadingRecentUsers = false
             }
     }
@@ -196,7 +241,8 @@ fun CreateGroupScreen(
             .createGroup(
                 currentUserId = currentUserId,
                 groupName = groupName.trim(),
-                memberIds = selectedUsers.map { it.uid }
+                memberIds = selectedUsers.map { it.uid },
+                groupPhotoBytes = groupPhotoBytes,
             )
             .onSuccess { groupId ->
                 isCreating = false
@@ -238,19 +284,16 @@ fun CreateGroupScreen(
                 title = {
                     Text(
                         text = if (showDetailsStep) "Group details" else "New group",
-                        fontWeight = FontWeight.Normal
+                        fontFamily = GoogleSansFlex,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 },
                 navigationIcon = {
-                    IconButton(
+                    InChatExpressiveBackButton(
                         onClick = { handleBack() },
-                        enabled = !isCreating
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back"
-                        )
-                    }
+                        enabled = !isCreating,
+                    )
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background
@@ -286,7 +329,7 @@ fun CreateGroupScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(50.dp),
-                        shape = RoundedCornerShape(16.dp),
+                        shapes = ButtonDefaults.shapes(),
                         enabled = if (showDetailsStep) {
                             !isCreating &&
                                 groupName.trim().isNotBlank() &&
@@ -296,9 +339,8 @@ fun CreateGroupScreen(
                         }
                     ) {
                         if (isCreating) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(19.dp),
-                                strokeWidth = 2.dp,
+                            InChatLoadingIndicator(
+                                size = 19.dp,
                                 color = MaterialTheme.colorScheme.onPrimary
                             )
                             Spacer(Modifier.width(10.dp))
@@ -341,9 +383,44 @@ fun CreateGroupScreen(
                     groupName = it.take(50)
                     errorMessage = null
                 },
+                groupPhotoBytes = groupPhotoBytes,
+                onEditPhotoClick = { showGroupPhotoEditor = true },
                 selectedUsers = selectedUsers,
                 errorMessage = errorMessage,
                 isCreating = isCreating
+            )
+        }
+    }
+
+    if (showGroupPhotoEditor) {
+        val currentPreviewDataUri = remember(groupPhotoBytes) {
+            groupPhotoBytes?.let { bytes ->
+                "data:image/jpeg;base64," + android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            }.orEmpty()
+        }
+        Dialog(
+            onDismissRequest = { showGroupPhotoEditor = false },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                decorFitsSystemWindows = false,
+            ),
+        ) {
+            ProfilePhotoScreen(
+                currentPhotoData = currentPreviewDataUri,
+                onBackClick = { showGroupPhotoEditor = false },
+                onSavePhoto = { imageBytes ->
+                    groupPhotoBytes = imageBytes
+                    showGroupPhotoEditor = false
+                },
+                onRemovePhoto = {
+                    groupPhotoBytes = null
+                    showGroupPhotoEditor = false
+                },
+                isSaving = false,
+                screenTitle = "Group Photo",
+                adjustmentTitle = "Adjust group photo",
+                adjustmentDescription = "Use the 3×3 grid to frame the group photo. Pinch to zoom and drag to position.",
+                removeButtonText = "Remove",
             )
         }
     }
@@ -437,10 +514,7 @@ private fun ParticipantSelectionStep(
                         .weight(1f),
                     contentAlignment = Alignment.Center
                 ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(24.dp),
-                        strokeWidth = 2.dp
-                    )
+                    InChatLoadingIndicator(size = 24.dp)
                 }
             }
 
@@ -451,10 +525,7 @@ private fun ParticipantSelectionStep(
                         .weight(1f),
                     contentAlignment = Alignment.Center
                 ) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(24.dp),
-                        strokeWidth = 2.dp
-                    )
+                    InChatLoadingIndicator(size = 24.dp)
                 }
             }
 
@@ -588,14 +659,15 @@ private fun ParticipantUserRow(
                 .weight(1f)
                 .padding(start = 12.dp)
         ) {
+            val cleanUsername = user.username.trim().removePrefix("@")
             Text(
-                text = user.displayName.ifBlank { user.username },
+                text = user.displayName.trim().ifBlank { cleanUsername }.ifBlank { "InChat user" },
                 fontWeight = FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = "@${user.username}",
+                text = if (cleanUsername.isNotBlank()) "@$cleanUsername" else "InChat user",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 1,
@@ -630,6 +702,7 @@ private fun ParticipantUserRow(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun SelectedParticipantChip(
     user: User,
@@ -642,7 +715,7 @@ private fun SelectedParticipantChip(
         color = MaterialTheme.colorScheme.surfaceVariant
     ) {
         Row(
-            modifier = Modifier.padding(start = 5.dp, end = 10.dp, top = 5.dp, bottom = 5.dp),
+            modifier = Modifier.padding(start = 5.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             InChatProfileAvatar(
@@ -651,20 +724,25 @@ private fun SelectedParticipantChip(
                 iconSize = 16.dp,
                 contentDescription = null
             )
+            val cleanUsername = user.username.trim().removePrefix("@")
+            val chipLabel = user.displayName.trim().ifBlank { cleanUsername }.ifBlank { "InChat user" }
             Text(
-                text = user.username,
-                modifier = Modifier.padding(start = 7.dp),
+                text = chipLabel,
+                modifier = Modifier.padding(start = 7.dp, end = 2.dp),
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.onSurface
             )
             IconButton(
                 onClick = onRemove,
-                modifier = Modifier.size(25.dp)
+                modifier = Modifier
+                    .size(34.dp)
+                    .clip(CircleShape),
+                shapes = IconButtonDefaults.shapes(),
             ) {
                 Icon(
                     imageVector = Icons.Default.Close,
-                    contentDescription = "Remove ${user.username}",
-                    modifier = Modifier.size(15.dp),
+                    contentDescription = "Remove $chipLabel",
+                    modifier = Modifier.size(16.dp),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
@@ -672,32 +750,82 @@ private fun SelectedParticipantChip(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun GroupDetailsStep(
     modifier: Modifier = Modifier,
     groupName: String,
     onGroupNameChange: (String) -> Unit,
+    groupPhotoBytes: ByteArray?,
+    onEditPhotoClick: () -> Unit,
     selectedUsers: List<User>,
     errorMessage: String?,
     isCreating: Boolean
 ) {
+    val previewBitmap = remember(groupPhotoBytes) {
+        groupPhotoBytes?.let { bytes ->
+            runCatching {
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+            }.getOrNull()
+        }
+    }
     Column(
         modifier = modifier
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 24.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Surface(
-            modifier = Modifier.size(76.dp),
-            shape = CircleShape,
-            color = MaterialTheme.colorScheme.surfaceVariant
+        Box(
+            modifier = Modifier.size(88.dp),
+            contentAlignment = Alignment.Center,
         ) {
-            Box(contentAlignment = Alignment.Center) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .clip(CircleShape)
+                    .clickable(enabled = !isCreating, onClick = onEditPhotoClick),
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.surfaceVariant
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    if (previewBitmap != null) {
+                        Image(
+                            bitmap = previewBitmap,
+                            contentDescription = "Group photo",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Default.GroupAdd,
+                            contentDescription = "Add group photo",
+                            modifier = Modifier.size(34.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+            FilledTonalIconButton(
+                onClick = onEditPhotoClick,
+                enabled = !isCreating,
+                shapes = IconButtonDefaults.shapes(),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .size(30.dp)
+                    .border(
+                        width = 2.dp,
+                        color = MaterialTheme.colorScheme.background,
+                        shape = CircleShape,
+                    ),
+                colors = IconButtonDefaults.filledTonalIconButtonColors(
+                    containerColor = MaterialTheme.colorScheme.primaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer,
+                ),
+            ) {
                 Icon(
-                    imageVector = Icons.Default.GroupAdd,
-                    contentDescription = null,
-                    modifier = Modifier.size(34.dp),
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    imageVector = Icons.Rounded.PhotoCamera,
+                    contentDescription = if (previewBitmap == null) "Add group photo" else "Change group photo",
+                    modifier = Modifier.size(15.dp),
                 )
             }
         }
@@ -725,9 +853,9 @@ private fun GroupDetailsStep(
             enabled = !isCreating,
             shape = RoundedCornerShape(20.dp),
             colors = TextFieldDefaults.colors(
-                focusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.62f),
-                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
-                disabledContainerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.30f),
+                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                disabledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
                 focusedIndicatorColor = Color.Transparent,
                 unfocusedIndicatorColor = Color.Transparent,
                 disabledIndicatorColor = Color.Transparent,
@@ -777,6 +905,7 @@ private fun GroupDetailsStep(
         }
 
         selectedUsers.forEach { user ->
+            val cleanUsername = user.username.trim().removePrefix("@")
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -790,7 +919,7 @@ private fun GroupDetailsStep(
                     contentDescription = null
                 )
                 Text(
-                    text = user.displayName.ifBlank { user.username },
+                    text = user.displayName.trim().ifBlank { cleanUsername }.ifBlank { "InChat user" },
                     modifier = Modifier
                         .weight(1f)
                         .padding(start = 11.dp),
@@ -800,7 +929,7 @@ private fun GroupDetailsStep(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = "@${user.username}",
+                    text = if (cleanUsername.isNotBlank()) "@$cleanUsername" else "InChat user",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1

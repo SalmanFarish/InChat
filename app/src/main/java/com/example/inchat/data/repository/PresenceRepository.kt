@@ -2,6 +2,7 @@ package com.example.inchat.data.repository
 
 import android.util.Log
 import com.example.inchat.data.model.Presence
+import com.google.android.gms.tasks.Tasks
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
@@ -101,8 +102,15 @@ object PresenceRepository {
         }
 
         val freshnessJob = launch {
+            FirebaseServerClock.start()
             while (isActive) {
-                delay(PresenceConnectionPolicy.RECHECK_INTERVAL_MILLIS)
+                delay(
+                    if (FirebaseServerClock.isSynced()) {
+                        PresenceConnectionPolicy.RECHECK_INTERVAL_MILLIS
+                    } else {
+                        2_000L
+                    }
+                )
                 emitPresence()
             }
         }
@@ -142,7 +150,9 @@ object PresenceRepository {
                         connectionTimestamps = emptyList()
                         if (!isOwner) onlineVisible = false
                         emitPresence()
-                        scheduleConnectionsRetry()
+                        if (error.code != DatabaseError.PERMISSION_DENIED) {
+                            scheduleConnectionsRetry()
+                        }
                     }
                 }
                 connectionsListener = listener
@@ -164,7 +174,9 @@ object PresenceRepository {
                         lastSeen = 0L
                         if (!isOwner) lastSeenVisible = false
                         emitPresence()
-                        scheduleLastSeenRetry()
+                        if (error.code != DatabaseError.PERMISSION_DENIED) {
+                            scheduleLastSeenRetry()
+                        }
                     }
                 }
                 lastSeenListener = listener
@@ -307,60 +319,58 @@ object PresenceRepository {
                         currentUid == uid &&
                         connectionAttemptGeneration == attemptId
 
-                connectionRef.onDisconnect().removeValue()
-                    .addOnCompleteListener { removeTask ->
-                        if (!isCurrentAttempt()) return@addOnCompleteListener
-                        if (!removeTask.isSuccessful) {
-                            connectionSetupInFlight = false
-                            Log.w("PresenceRepository", "Could not register connection cleanup for $uid", removeTask.exception)
-                            return@addOnCompleteListener
-                        }
-
-                        lastSeenRef.onDisconnect().setValue(ServerValue.TIMESTAMP)
-                            .addOnCompleteListener { lastSeenTask ->
-                                if (!isCurrentAttempt()) return@addOnCompleteListener
-                                if (!lastSeenTask.isSuccessful) {
-                                    connectionSetupInFlight = false
-                                    Log.w("PresenceRepository", "Could not register last-seen cleanup for $uid", lastSeenTask.exception)
-                                    return@addOnCompleteListener
-                                }
-
-                                activeConnectionRef = connectionRef
-                                connectionSetupInFlight = false
-                                connectionRef.setValue(ServerValue.TIMESTAMP)
-                                    .addOnSuccessListener {
-                                        if (!isCurrentAttempt()) {
-                                            connectionRef.removeValue()
-                                        } else {
-                                            heartbeatJob?.cancel()
-                                            heartbeatJob = presenceScope.launch {
-                                                while (isActive && isCurrentAttempt()) {
-                                                    delay(PresenceConnectionPolicy.HEARTBEAT_INTERVAL_MILLIS)
-                                                    if (!isCurrentAttempt()) break
-                                                    try {
-                                                        connectionRef.setValue(ServerValue.TIMESTAMP).await()
-                                                    } catch (cancelled: CancellationException) {
-                                                        throw cancelled
-                                                    } catch (error: Exception) {
-                                                        Log.w(
-                                                            "PresenceRepository",
-                                                            "Could not refresh presence heartbeat for $uid",
-                                                            error
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    .addOnFailureListener { error ->
-                                        if (isCurrentAttempt()) {
-                                            activeConnectionRef = null
-                                            connectionSetupInFlight = false
-                                        }
-                                        Log.w("PresenceRepository", "Could not publish presence connection for $uid", error)
-                                    }
-                            }
+                Tasks.whenAllComplete(
+                    connectionRef.onDisconnect().removeValue(),
+                    lastSeenRef.onDisconnect().setValue(ServerValue.TIMESTAMP),
+                ).addOnCompleteListener { disconnectTask ->
+                    if (!isCurrentAttempt()) return@addOnCompleteListener
+                    val completedTasks = disconnectTask.result.orEmpty()
+                    val failedTask = completedTasks.firstOrNull { !it.isSuccessful }
+                    if (!disconnectTask.isSuccessful || failedTask != null) {
+                        connectionSetupInFlight = false
+                        Log.w(
+                            "PresenceRepository",
+                            "Could not register presence disconnect cleanup for $uid",
+                            failedTask?.exception ?: disconnectTask.exception,
+                        )
+                        return@addOnCompleteListener
                     }
+
+                    activeConnectionRef = connectionRef
+                    connectionSetupInFlight = false
+                    connectionRef.setValue(ServerValue.TIMESTAMP)
+                        .addOnSuccessListener {
+                            if (!isCurrentAttempt()) {
+                                connectionRef.removeValue()
+                            } else {
+                                heartbeatJob?.cancel()
+                                heartbeatJob = presenceScope.launch {
+                                    while (isActive && isCurrentAttempt()) {
+                                        delay(PresenceConnectionPolicy.HEARTBEAT_INTERVAL_MILLIS)
+                                        if (!isCurrentAttempt()) break
+                                        try {
+                                            connectionRef.setValue(ServerValue.TIMESTAMP).await()
+                                        } catch (cancelled: CancellationException) {
+                                            throw cancelled
+                                        } catch (error: Exception) {
+                                            Log.w(
+                                                "PresenceRepository",
+                                                "Could not refresh presence heartbeat for $uid",
+                                                error
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        .addOnFailureListener { error ->
+                            if (isCurrentAttempt()) {
+                                activeConnectionRef = null
+                                connectionSetupInFlight = false
+                            }
+                            Log.w("PresenceRepository", "Could not publish presence connection for $uid", error)
+                        }
+                }
             }
 
             override fun onCancelled(error: DatabaseError) {

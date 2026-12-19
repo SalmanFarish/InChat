@@ -1,18 +1,18 @@
 package com.example.inchat.ui.settings
 
+import android.Manifest
 import android.content.Intent
-import android.widget.Toast
-import androidx.compose.material.icons.outlined.Share
-import com.example.inchat.update.InstalledApkShare
-import kotlinx.coroutines.CancellationException
-
-import com.example.inchat.ui.components.inChatOutlinedTextFieldColors
-import com.example.inchat.ui.components.InChatActionDialog
-
-import androidx.compose.foundation.BorderStroke
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,1013 +22,1022 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.AccountCircle
+import androidx.compose.material.icons.outlined.Block
 import androidx.compose.material.icons.outlined.ChevronRight
-import androidx.compose.material.icons.outlined.DeleteForever
-import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.outlined.Close
+import androidx.compose.material.icons.outlined.CloudUpload
+import androidx.compose.material.icons.outlined.Devices
+import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Key
 import androidx.compose.material.icons.outlined.Logout
-import androidx.compose.material.icons.outlined.Visibility
+import androidx.compose.material.icons.outlined.Notifications
+import androidx.compose.material.icons.outlined.Palette
+import androidx.compose.material.icons.outlined.Search
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Storage
 import androidx.compose.material.icons.outlined.SystemUpdateAlt
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
-import androidx.compose.material.icons.outlined.ContentCopy
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material.icons.outlined.Visibility
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.core.app.NotificationManagerCompat
+import androidx.core.content.ContextCompat
+import com.example.inchat.BuildConfig
+import com.example.inchat.data.backup.BackupPreferences
+import com.example.inchat.data.media.CachedMediaBreakdown
+import com.example.inchat.data.media.EncryptedMediaCache
+import com.example.inchat.notification.NotificationPreferences
 import com.example.inchat.ui.auth.AuthViewModel
-import com.example.inchat.ui.auth.GoogleSignInHelper
+import com.example.inchat.ui.components.InChatActionDialog
+import com.example.inchat.ui.components.InChatExpressiveBackButton
+import com.example.inchat.ui.components.InChatSnackbarHost
+import com.example.inchat.ui.components.showInChatFeedback
 import com.example.inchat.ui.theme.GoogleSansFlex
+import com.example.inchat.ui.theme.ThemeMode
+import com.example.inchat.ui.theme.ThemePreferences
+import com.example.inchat.ui.theme.colorSchemeForPalette
+import kotlin.math.roundToInt
+import com.example.inchat.update.InstalledApkShare
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.util.Locale
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun SettingsScreen(
     username: String,
     uid: String,
     authViewModel: AuthViewModel,
     onBackClick: () -> Unit,
+    onAccountSecurityClick: () -> Unit,
+    onDevicesClick: () -> Unit,
     onPrivacyClick: () -> Unit,
-    onDeviceTransferClick: () -> Unit,
+    onNotificationsClick: () -> Unit,
+    onStorageMediaClick: () -> Unit,
+    onChatBackupClick: () -> Unit,
+    onColorPaletteClick: () -> Unit,
     onAppUpdatesClick: () -> Unit,
+    onAboutClick: () -> Unit,
 ) {
     val context = LocalContext.current
-    val clipboardManager = LocalClipboardManager.current
     val coroutineScope = rememberCoroutineScope()
-    val isGoogleAccount = authViewModel.usesGoogleSignIn()
-    val currentEmail by authViewModel.email.collectAsState()
-
-    var hasPasswordSignIn by remember {
-        mutableStateOf(authViewModel.hasPasswordSignIn())
+    val themeMode by ThemePreferences.themeMode.collectAsState()
+    val appPalette by ThemePreferences.appPalette.collectAsState()
+    val chatFontSizeSp by ThemePreferences.chatFontSizeSp.collectAsState()
+    val isDarkPreview = when (themeMode) {
+        ThemeMode.SYSTEM -> isSystemInDarkTheme()
+        ThemeMode.LIGHT -> false
+        ThemeMode.DARK -> true
     }
-    var showAddPasswordDialog by remember { mutableStateOf(false) }
-    var newPassword by remember { mutableStateOf("") }
-    var confirmNewPassword by remember { mutableStateOf("") }
-    var newPasswordVisible by remember { mutableStateOf(false) }
-    var confirmNewPasswordVisible by remember { mutableStateOf(false) }
-    var addPasswordLoading by remember { mutableStateOf(false) }
-    var addPasswordError by remember { mutableStateOf<String?>(null) }
-    var passwordAddedMessage by remember { mutableStateOf<String?>(null) }
+    val activeScheme = remember(appPalette, isDarkPreview) {
+        colorSchemeForPalette(appPalette, isDarkPreview)
+    }
 
+    var hasPasswordSignIn by remember { mutableStateOf(authViewModel.hasPasswordSignIn()) }
     var showLogoutDialog by remember { mutableStateOf(false) }
+    var isSearching by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    val searchFocusRequester = remember { FocusRequester() }
+    val snackbarHostState = remember { SnackbarHostState() }
 
-    var showDeleteDialog by remember { mutableStateOf(false) }
-    var deletePassword by remember { mutableStateOf("") }
-    var deleteLoading by remember { mutableStateOf(false) }
-    var deleteError by remember { mutableStateOf<String?>(null) }
+    BackHandler(enabled = isSearching) {
+        isSearching = false
+        searchQuery = ""
+    }
+
+    LaunchedEffect(isSearching) {
+        if (isSearching) {
+            searchFocusRequester.requestFocus()
+        }
+    }
+
+    val notificationPrefs by NotificationPreferences.state.collectAsState()
+    val backupState by BackupPreferences.state.collectAsState()
+    var systemNotificationsEnabled by remember {
+        mutableStateOf(areAppNotificationsAllowed(context))
+    }
+    var mediaBreakdown by remember { mutableStateOf<CachedMediaBreakdown?>(null) }
+    var dataUsage by remember { mutableStateOf<DataUsageSnapshot?>(null) }
+    LaunchedEffect(uid) {
+        withContext(Dispatchers.IO) {
+            BackupPreferences.load(context, uid)
+            NotificationPreferences.ensureLoaded(context)
+        }
+        mediaBreakdown = withContext(Dispatchers.IO) {
+            EncryptedMediaCache.getStorageBreakdown(context)
+        }
+        dataUsage = withContext(Dispatchers.IO) {
+            DataUsageTracker.getSnapshot(context)
+        }
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                hasPasswordSignIn = authViewModel.hasPasswordSignIn()
+                systemNotificationsEnabled = areAppNotificationsAllowed(context)
+                coroutineScope.launch {
+                    withContext(Dispatchers.IO) {
+                        NotificationPreferences.ensureLoaded(context)
+                    }
+                    mediaBreakdown = withContext(Dispatchers.IO) {
+                        EncryptedMediaCache.getStorageBreakdown(context)
+                    }
+                    dataUsage = withContext(Dispatchers.IO) {
+                        DataUsageTracker.getSnapshot(context)
+                    }
+                }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        snackbarHost = { InChatSnackbarHost(snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = {
-                    Text(
-                        text = "Settings",
-                        fontFamily = GoogleSansFlex,
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.Medium,
-                        letterSpacing = (-0.35).sp
-                    )
+                    if (isSearching) {
+                        TextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .focusRequester(searchFocusRequester),
+                            placeholder = {
+                                Text(
+                                    text = "Search settings…",
+                                    fontFamily = GoogleSansFlex,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                fontFamily = GoogleSansFlex,
+                                color = MaterialTheme.colorScheme.onBackground,
+                            ),
+                            colors = TextFieldDefaults.colors(
+                                focusedContainerColor = Color.Transparent,
+                                unfocusedContainerColor = Color.Transparent,
+                                disabledContainerColor = Color.Transparent,
+                                focusedIndicatorColor = Color.Transparent,
+                                unfocusedIndicatorColor = Color.Transparent,
+                                disabledIndicatorColor = Color.Transparent,
+                            ),
+                        )
+                    } else {
+                        Text(
+                            text = "Settings",
+                            fontFamily = GoogleSansFlex,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBackClick) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back"
-                        )
+                    InChatExpressiveBackButton(
+                        onClick = {
+                            if (isSearching) {
+                                isSearching = false
+                                searchQuery = ""
+                            } else {
+                                onBackClick()
+                            }
+                        },
+                    )
+                },
+                actions = {
+                    if (isSearching) {
+                        if (searchQuery.isNotEmpty()) {
+                            IconButton(
+                                onClick = { searchQuery = "" },
+                                shapes = IconButtonDefaults.shapes(),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Close,
+                                    contentDescription = "Clear search",
+                                )
+                            }
+                        }
+                    } else {
+                        IconButton(
+                            onClick = { isSearching = true },
+                            shapes = IconButtonDefaults.shapes(),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Search,
+                                contentDescription = "Search settings",
+                            )
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background,
                     scrolledContainerColor = MaterialTheme.colorScheme.background,
                     titleContentColor = MaterialTheme.colorScheme.onBackground,
-                    navigationIconContentColor = MaterialTheme.colorScheme.onBackground
-                )
+                    navigationIconContentColor = MaterialTheme.colorScheme.onBackground,
+                ),
             )
-        }
+        },
     ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = androidx.compose.foundation.layout.PaddingValues(
-                start = 18.dp,
-                top = 10.dp,
-                end = 18.dp,
-                bottom = 34.dp
-            ),
-            verticalArrangement = Arrangement.spacedBy(17.dp)
-        ) {
-            item {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 2.dp, bottom = 2.dp)
-                ) {
-                    Text(
-                        text = "ACCOUNT CENTER",
-                        style = MaterialTheme.typography.labelSmall.copy(
-                            fontFamily = GoogleSansFlex,
-                            fontSize = 10.sp,
-                            letterSpacing = 1.15.sp,
-                            fontWeight = FontWeight.Medium
+        if (isSearching) {
+            val searchEntries = remember(username, hasPasswordSignIn, themeMode, appPalette) {
+                listOf(
+                    SettingsSearchEntry(
+                        title = "Account & security",
+                        subtitle = "@${username.trim().ifBlank { "unknown" }} · Profile, email, password & passkeys",
+                        keywords = listOf("account", "security", "username", "email", "profile"),
+                        icon = Icons.Outlined.AccountCircle,
+                        onClick = onAccountSecurityClick,
+                    ),
+                    SettingsSearchEntry(
+                        title = "Password & passkeys",
+                        subtitle = if (hasPasswordSignIn) "Password linked · Sign-in & passkeys" else "Set password, passkeys & sign-in",
+                        keywords = listOf("password", "passkey", "login", "sign in", "biometric", "2fa", "auth"),
+                        icon = Icons.Outlined.Key,
+                        onClick = onAccountSecurityClick,
+                    ),
+                    SettingsSearchEntry(
+                        title = "Logged-in devices",
+                        subtitle = "See active devices, locations & move to a new phone",
+                        keywords = listOf("devices", "location", "logged in", "sessions", "linked", "phone", "transfer"),
+                        icon = Icons.Outlined.Devices,
+                        onClick = onDevicesClick,
+                    ),
+                    SettingsSearchEntry(
+                        title = "Privacy & visibility",
+                        subtitle = "Last seen, online status, read receipts & typing",
+                        keywords = listOf("privacy", "visibility", "last seen", "online", "read receipts", "typing"),
+                        icon = Icons.Outlined.Visibility,
+                        onClick = onPrivacyClick,
+                    ),
+                    SettingsSearchEntry(
+                        title = "Blocked users",
+                        subtitle = "View and manage blocked contacts",
+                        keywords = listOf("block", "blocked", "unblock", "contacts"),
+                        icon = Icons.Outlined.Block,
+                        onClick = onPrivacyClick,
+                    ),
+                    SettingsSearchEntry(
+                        title = "Notifications",
+                        subtitle = "Message alerts, previews, calls & sounds",
+                        keywords = listOf("notifications", "alerts", "sound", "vibrate", "previews", "calls", "mute"),
+                        icon = Icons.Outlined.Notifications,
+                        onClick = onNotificationsClick,
+                    ),
+                    SettingsSearchEntry(
+                        title = "Storage, media & data",
+                        subtitle = "Cached media, auto-download & data usage",
+                        keywords = listOf("storage", "media", "cache", "data", "clear", "files", "network"),
+                        icon = Icons.Outlined.Storage,
+                        onClick = onStorageMediaClick,
+                    ),
+                    SettingsSearchEntry(
+                        title = "Google Drive backup",
+                        subtitle = "Back up encryption keys & messages to Google Drive",
+                        keywords = listOf("backup", "drive", "google drive", "restore", "keys", "messages"),
+                        icon = Icons.Outlined.CloudUpload,
+                        onClick = onChatBackupClick,
+                    ),
+                    SettingsSearchEntry(
+                        title = "Chat preferences",
+                        subtitle = "${themeMode.label} · ${appPalette.label} · ${chatFontSizeSp.roundToInt()} sp · Enter, timestamps & emoji",
+                        keywords = listOf("chat", "preferences", "enter", "send with enter", "timestamp", "emoji", "link preview"),
+                        icon = Icons.Outlined.Palette,
+                        onClick = onColorPaletteClick,
+                    ),
+                    SettingsSearchEntry(
+                        title = "Theme & palette",
+                        subtitle = "${themeMode.label} · ${appPalette.label}",
+                        keywords = listOf("theme", "palette", "color", "dark mode", "light mode", "appearance"),
+                        icon = Icons.Outlined.Palette,
+                        onClick = onColorPaletteClick,
+                    ),
+                    SettingsSearchEntry(
+                        title = "Message text size",
+                        subtitle = "Adjust chat bubble font size (12–22 sp)",
+                        keywords = listOf("font", "text size", "font size", "bigger", "smaller", "zoom", "accessibility"),
+                        icon = Icons.Outlined.Palette,
+                        onClick = onColorPaletteClick,
+                    ),
+                    SettingsSearchEntry(
+                        title = "Chat wallpaper",
+                        subtitle = "Telegram-style 4-corner mesh gradients & doodles",
+                        keywords = listOf(
+                            "wallpaper", "background", "pattern", "doodle", "daylight", "sage",
+                            "pets", "cats", "dogs", "aurora", "twilight", "chill", "games", "mesh", "gradient", "intensity",
                         ),
-                        color = MaterialTheme.colorScheme.primary
-                    )
-
-                    Spacer(Modifier.height(6.dp))
-
-                    Text(
-                        text = "Your account, your control.",
-                        style = MaterialTheme.typography.bodyMedium.copy(
-                            fontFamily = GoogleSansFlex,
-                            fontSize = 14.sp,
-                            lineHeight = 20.sp
-                        ),
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            }
-
-            item {
-                SettingsSectionLabel("ACCOUNT")
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    border = BorderStroke(
-                        0.8.dp,
-                        MaterialTheme.colorScheme.outlineVariant
-                    )
-                ) {
-                    Column {
-                        Row(
-                            modifier = Modifier.padding(
-                                horizontal = 16.dp,
-                                vertical = 14.dp
-                            ),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            SettingsIconTile(
-                                icon = Icons.Outlined.AccountCircle,
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-
-                            Spacer(Modifier.width(12.dp))
-
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Your InChat account",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-
-                                Spacer(Modifier.height(3.dp))
-
-                                Text(
-                                    text = "@${username.trim().ifBlank { "unknown" }}",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.primary,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-
-                        androidx.compose.material3.HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 15.dp),
-                            color = MaterialTheme.colorScheme.outlineVariant
-                        )
-
-                        if (currentEmail.isNotBlank()) {
-                            CopyableSettingRow(
-                                title = "Email address",
-                                value = currentEmail,
-                                onCopy = {
-                                    clipboardManager.setText(AnnotatedString(currentEmail))
+                        icon = Icons.Outlined.Palette,
+                        onClick = onColorPaletteClick,
+                    ),
+                    SettingsSearchEntry(
+                        title = "App updates",
+                        subtitle = "Check for new versions of InChat",
+                        keywords = listOf("updates", "version", "upgrade", "release", "download"),
+                        icon = Icons.Outlined.SystemUpdateAlt,
+                        onClick = onAppUpdatesClick,
+                    ),
+                    SettingsSearchEntry(
+                        title = "Share InChat",
+                        subtitle = "Send the app APK to another device",
+                        keywords = listOf("share", "apk", "invite", "send app"),
+                        icon = Icons.Outlined.Share,
+                        onClick = {
+                            coroutineScope.launch {
+                                try {
+                                    val shareIntent = InstalledApkShare.createShareIntent(context)
+                                    context.startActivity(
+                                        Intent.createChooser(shareIntent, "Share InChat")
+                                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                    )
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (failure: Exception) {
+                                    snackbarHostState.showInChatFeedback(
+                                        failure.message ?: "Could not prepare InChat for sharing.",
+                                    )
                                 }
-                            )
-
-                            androidx.compose.material3.HorizontalDivider(
-                                modifier = Modifier.padding(horizontal = 15.dp),
-                                color = MaterialTheme.colorScheme.outlineVariant
-                            )
-                        }
-
-                        CopyableSettingRow(
-                            title = "Username",
-                            value = "@${username.trim()}",
-                            onCopy = {
-                                clipboardManager.setText(AnnotatedString(username.trim()))
                             }
-                        )
+                        },
+                    ),
+                    SettingsSearchEntry(
+                        title = "About InChat",
+                        subtitle = "Version ${BuildConfig.VERSION_NAME} · @SalmanFarish",
+                        keywords = listOf("about", "version", "info", "credits", "developer"),
+                        icon = Icons.Outlined.Info,
+                        onClick = onAboutClick,
+                    ),
+                    SettingsSearchEntry(
+                        title = "Log out",
+                        subtitle = "Sign out on this device",
+                        keywords = listOf("log out", "logout", "sign out", "exit"),
+                        icon = Icons.Outlined.Logout,
+                        onClick = { showLogoutDialog = true },
+                    ),
+                )
+            }
 
-                        androidx.compose.material3.HorizontalDivider(
-                            modifier = Modifier.padding(horizontal = 15.dp),
-                            color = MaterialTheme.colorScheme.outlineVariant
-                        )
-
-                        CopyableSettingRow(
-                            title = "Account ID",
-                            value = uid.trim(),
-                            onCopy = {
-                                clipboardManager.setText(AnnotatedString(uid.trim()))
-                            }
-                        )
+            val trimmedQuery = searchQuery.trim()
+            val filteredEntries = remember(searchEntries, trimmedQuery) {
+                if (trimmedQuery.isBlank()) {
+                    searchEntries
+                } else {
+                    val needle = trimmedQuery.lowercase(Locale.ROOT)
+                    searchEntries.filter { entry ->
+                        entry.title.lowercase(Locale.ROOT).contains(needle) ||
+                            entry.subtitle.lowercase(Locale.ROOT).contains(needle) ||
+                            entry.keywords.any { it.contains(needle) }
                     }
                 }
             }
 
-            item {
-                SettingsSectionLabel("SECURITY & SIGN-IN")
-                Surface(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(18.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    border = BorderStroke(
-                        0.8.dp,
-                        MaterialTheme.colorScheme.outlineVariant
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier.padding(
-                            horizontal = 16.dp,
-                            vertical = 15.dp
-                        )
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    top = 8.dp,
+                    end = 16.dp,
+                    bottom = 32.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (filteredEntries.isEmpty()) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 48.dp, start = 16.dp, end = 16.dp),
+                            contentAlignment = Alignment.Center,
                         ) {
-                            SettingsIconTile(
-                                icon = Icons.Outlined.Lock,
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-
-                            Spacer(Modifier.width(12.dp))
-
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = "Password sign-in",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.Medium,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-
-                                Spacer(Modifier.height(3.dp))
-
-                                Text(
-                                    text = when {
-                                        hasPasswordSignIn ->
-                                            "Email and password sign-in is available."
-                                        isGoogleAccount ->
-                                            "Add a password as another way to sign in."
-                                        else ->
-                                            "Password sign-in is not linked to this account."
-                                    },
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-
-                            Spacer(Modifier.width(8.dp))
-
-                            SettingsStatusPill(
-                                label = if (hasPasswordSignIn) "ON" else if (isGoogleAccount) "NOT SET" else "—",
-                                active = hasPasswordSignIn
+                            Text(
+                                text = "No settings match \"$trimmedQuery\"",
+                                style = MaterialTheme.typography.bodyMedium.copy(
+                                    fontFamily = GoogleSansFlex,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-
-                        if (isGoogleAccount && !hasPasswordSignIn) {
-                            Spacer(Modifier.height(10.dp))
-
-                            androidx.compose.material3.HorizontalDivider(
-                                color = MaterialTheme.colorScheme.outlineVariant
-                            )
-
-                            TextButton(
-                                onClick = {
-                                    newPassword = ""
-                                    confirmNewPassword = ""
-                                    newPasswordVisible = false
-                                    confirmNewPasswordVisible = false
-                                    addPasswordError = null
-                                    showAddPasswordDialog = true
-                                },
-                                modifier = Modifier
-                                    .align(Alignment.End)
-                                    .padding(top = 4.dp)
-                            ) {
-                                Text(
-                                    text = "Add password",
-                                    fontWeight = FontWeight.Medium
-                                )
-                            }
-                        }
+                    }
+                } else {
+                    items(filteredEntries, key = { it.title }) { entry ->
+                        SettingsNavigationRow(
+                            icon = entry.icon,
+                            iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            iconContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                            title = entry.title,
+                            description = entry.subtitle,
+                            onClick = {
+                                isSearching = false
+                                searchQuery = ""
+                                entry.onClick()
+                            },
+                        )
                     }
                 }
             }
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+                contentPadding = PaddingValues(
+                    start = 16.dp,
+                    top = 8.dp,
+                    end = 16.dp,
+                    bottom = 32.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                // 1. Account & Security (Highest Priority)
+                item {
+                    SettingsSectionLabel("Account & security")
+                    SettingsNavigationRow(
+                        icon = Icons.Outlined.AccountCircle,
+                        iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                        iconContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                        title = "Account & security",
+                        description = buildString {
+                            append("@${username.trim().ifBlank { "unknown" }}")
+                            append(" · ")
+                            append(if (hasPasswordSignIn) "Password linked" else "Device & sign-in")
+                        },
+                        onClick = onAccountSecurityClick,
+                    )
+                }
 
+                // 2. Privacy
             item {
-                SettingsSectionLabel("DEVICES")
-                SettingsNavigationRow(
-                    icon = Icons.Outlined.Lock,
-                    title = "Move to a new phone",
-                    description = "Use a QR code to move your secure InChat identity to a new phone.",
-                    onClick = onDeviceTransferClick
-                )
-            }
-
-            item {
-                SettingsSectionLabel("APP")
-                SettingsNavigationRow(
-                    icon = Icons.Outlined.SystemUpdateAlt,
-                    title = "App updates",
-                    description = "Check for the latest InChat version.",
-                    onClick = onAppUpdatesClick
-                )
-                Spacer(Modifier.height(9.dp))
-                SettingsNavigationRow(
-                    icon = Icons.Outlined.Share,
-                    title = "Share InChat",
-                    description = "Send the installed APK using Quick Share or another app.",
-                    onClick = {
-                        coroutineScope.launch {
-                            try {
-                                val shareIntent = InstalledApkShare.createShareIntent(context)
-                                context.startActivity(
-                                    Intent.createChooser(shareIntent, "Share InChat")
-                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                )
-                            } catch (cancelled: CancellationException) {
-                                throw cancelled
-                            } catch (failure: Exception) {
-                                Toast.makeText(
-                                    context,
-                                    failure.message ?: "Could not prepare InChat for sharing.",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            }
-                        }
-                    }
-                )
-            }
-
-            item {
-                SettingsSectionLabel("PRIVACY & VISIBILITY")
+                SettingsSectionLabel("Privacy")
                 SettingsNavigationRow(
                     icon = Icons.Outlined.Visibility,
+                    iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    iconContainerColor = MaterialTheme.colorScheme.primaryContainer,
                     title = "Privacy & visibility",
-                    description = "Choose who can see your last seen time, online status and read receipts.",
-                    onClick = onPrivacyClick
+                    description = "Last seen, online status, read receipts, and blocked users.",
+                    onClick = onPrivacyClick,
                 )
             }
 
+            // 3. Notifications
             item {
-                SettingsSectionLabel("ACCOUNT ACTIONS")
-                Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                    SettingsActionRow(
-                        icon = Icons.Outlined.Logout,
-                        title = "Log out",
-                        subtitle = "Sign out of this InChat account.",
-                        destructive = false,
-                        onClick = {
-                            showLogoutDialog = true
-                        }
-                    )
-
-                    SettingsActionRow(
-                        icon = Icons.Outlined.DeleteForever,
-                        title = "Delete account",
-                        subtitle = "Permanently remove your account and profile data.",
-                        destructive = true,
-                        onClick = {
-                            deletePassword = ""
-                            deleteError = null
-                            showDeleteDialog = true
-                        }
-                    )
+                SettingsSectionLabel("Notifications")
+                val notifSummary = when {
+                    !systemNotificationsEnabled -> "Turned off in Android settings."
+                    !notificationPrefs.directMessagesEnabled && !notificationPrefs.groupMessagesEnabled ->
+                        "Message alerts muted."
+                    !notificationPrefs.showPreviews -> "Alerts on · previews hidden."
+                    else -> "Messages, previews, and calls."
                 }
+                SettingsNavigationRow(
+                    icon = Icons.Outlined.Notifications,
+                    iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    iconContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    title = "Notifications",
+                    description = notifSummary,
+                    onClick = onNotificationsClick,
+                )
             }
 
+            // 4. Storage & Media
             item {
-                Column(
+                SettingsSectionLabel("Storage & media")
+                val cacheText = when (val breakdown = mediaBreakdown) {
+                    null -> "Checking cached media…"
+                    else -> if (breakdown.totalCount == 0) {
+                        "No cached media"
+                    } else {
+                        "${formatMediaBytes(breakdown.totalBytes)} cached (${breakdown.totalCount} files)"
+                    }
+                }
+                val dataText = dataUsage
+                    ?.takeIf { it.supported }
+                    ?.let { "${formatMediaBytes(it.totalBytes)} data used" }
+                SettingsNavigationRow(
+                    icon = Icons.Outlined.Storage,
+                    iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    iconContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    title = "Storage, media & data",
+                    description = listOfNotNull(cacheText, dataText).joinToString(" · "),
+                    onClick = onStorageMediaClick,
+                )
+            }
+
+            // 5. Chat backup
+            item {
+                SettingsSectionLabel("Chat backup")
+                val backupDateFormat = remember {
+                    java.text.SimpleDateFormat("MMM d · h:mm a", Locale.getDefault())
+                }
+                val backupSummary = when {
+                    !backupState.lastBackupError.isNullOrBlank() ->
+                        backupState.lastBackupError.orEmpty()
+                    backupState.lastBackupAtMillis > 0L -> {
+                        val dateStr = backupDateFormat.format(java.util.Date(backupState.lastBackupAtMillis))
+                        "Last backup: $dateStr · ${backupState.lastBackupMessageCount} messages."
+                    }
+                    else -> "Back up encryption keys & messages to Google Drive."
+                }
+                SettingsNavigationRow(
+                    icon = Icons.Outlined.CloudUpload,
+                    iconTint = MaterialTheme.colorScheme.onPrimaryContainer,
+                    iconContainerColor = MaterialTheme.colorScheme.primaryContainer,
+                    title = "Google Drive backup",
+                    description = backupSummary,
+                    onClick = onChatBackupClick,
+                )
+            }
+
+            // 4. Chat preferences & appearance
+            item {
+                SettingsSectionLabel("Chat & appearance")
+                Surface(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 8.dp, bottom = 4.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable(onClick = onColorPaletteClick),
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    tonalElevation = 0.dp,
                 ) {
-                    Text(
-                        text = "Private conversations. Minimal identity.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SettingsIconTile(
+                            icon = Icons.Outlined.Palette,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Chat preferences",
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    fontFamily = GoogleSansFlex,
+                                    fontSize = 14.sp,
+                                ),
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.onSurface,
+                            )
+                            Spacer(Modifier.height(3.dp))
+                            Text(
+                                text = "${themeMode.label} · ${appPalette.label} · ${chatFontSizeSp.roundToInt()} sp",
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = GoogleSansFlex,
+                                    fontSize = 12.sp,
+                                ),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy((-6).dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .background(activeScheme.primary, CircleShape)
+                                    .border(1.dp, MaterialTheme.colorScheme.surface, CircleShape),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .background(activeScheme.tertiaryContainer, CircleShape)
+                                    .border(1.dp, MaterialTheme.colorScheme.surface, CircleShape),
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .background(activeScheme.secondaryContainer, CircleShape)
+                                    .border(1.dp, MaterialTheme.colorScheme.surface, CircleShape),
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Icon(
+                            imageVector = Icons.Outlined.ChevronRight,
+                            contentDescription = "Open appearance",
+                            modifier = Modifier.size(19.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
+
+            // 5. App
+            item {
+                SettingsSectionLabel("App")
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    val updatesShape = RoundedCornerShape(
+                        topStart = 20.dp,
+                        topEnd = 20.dp,
+                        bottomStart = 6.dp,
+                        bottomEnd = 6.dp,
+                    )
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(updatesShape)
+                            .clickable(onClick = onAppUpdatesClick),
+                        shape = updatesShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        tonalElevation = 0.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 15.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SettingsIconTile(
+                                icon = Icons.Outlined.SystemUpdateAlt,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "App updates",
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontFamily = GoogleSansFlex,
+                                        fontSize = 14.sp,
+                                    ),
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "Check for new versions.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Outlined.ChevronRight,
+                                contentDescription = "Open app updates",
+                                modifier = Modifier.size(19.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    val shareShape = RoundedCornerShape(6.dp)
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(shareShape)
+                            .clickable {
+                                coroutineScope.launch {
+                                    try {
+                                        val shareIntent = InstalledApkShare.createShareIntent(context)
+                                        context.startActivity(
+                                            Intent.createChooser(shareIntent, "Share InChat")
+                                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                        )
+                                    } catch (cancelled: CancellationException) {
+                                        throw cancelled
+                                    } catch (failure: Exception) {
+                                        snackbarHostState.showInChatFeedback(
+                                            failure.message ?: "Could not prepare InChat for sharing.",
+                                        )
+                                    }
+                                }
+                            },
+                        shape = shareShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        tonalElevation = 0.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 15.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SettingsIconTile(
+                                icon = Icons.Outlined.Share,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Share InChat",
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontFamily = GoogleSansFlex,
+                                        fontSize = 14.sp,
+                                    ),
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "Send the app APK to another device.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Outlined.ChevronRight,
+                                contentDescription = "Share InChat",
+                                modifier = Modifier.size(19.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    val aboutShape = RoundedCornerShape(
+                        topStart = 6.dp,
+                        topEnd = 6.dp,
+                        bottomStart = 20.dp,
+                        bottomEnd = 20.dp,
+                    )
+                    Surface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(aboutShape)
+                            .clickable(onClick = onAboutClick),
+                        shape = aboutShape,
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        tonalElevation = 0.dp,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 15.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SettingsIconTile(
+                                icon = Icons.Outlined.Info,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                containerColor = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "About InChat",
+                                    style = MaterialTheme.typography.titleSmall.copy(
+                                        fontFamily = GoogleSansFlex,
+                                        fontSize = 14.sp,
+                                    ),
+                                    fontWeight = FontWeight.Medium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                )
+                                Spacer(Modifier.height(2.dp))
+                                Text(
+                                    text = "Version ${BuildConfig.VERSION_NAME} · @SalmanFarish",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Outlined.ChevronRight,
+                                contentDescription = "Open about InChat",
+                                modifier = Modifier.size(19.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 6. Session
+            item {
+                val isLoggingOut by authViewModel.isLoggingOut.collectAsState()
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable(enabled = !isLoggingOut) { showLogoutDialog = true },
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    tonalElevation = 0.dp,
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 15.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        SettingsIconTile(
+                            icon = Icons.Outlined.Logout,
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                            containerColor = MaterialTheme.colorScheme.primaryContainer,
+                        )
+                        Spacer(Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (isLoggingOut) "Logging out…" else "Log out",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                text = if (isLoggingOut) "Signing out on this device…" else "Sign out on this device.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Outlined.ChevronRight,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
         }
     }
 
     if (showLogoutDialog) {
+        val isLoggingOut by authViewModel.isLoggingOut.collectAsState()
         InChatActionDialog(
-            title = "Log out?",
-            description = "You will be signed out of this InChat account on this device.",
+            title = if (isLoggingOut) "Logging out…" else "Log out?",
+            description = if (isLoggingOut) {
+                "Signing out of this InChat account on this device."
+            } else {
+                "You will be signed out of this InChat account on this device."
+            },
             titleIcon = Icons.Outlined.Logout,
-            confirmLabel = "Log out",
+            confirmLabel = if (isLoggingOut) "Logging out…" else "Log out",
             confirmIcon = Icons.Outlined.Logout,
+            confirmEnabled = !isLoggingOut,
+            dismissEnabled = !isLoggingOut,
+            isLoading = isLoggingOut,
             onConfirm = {
-                showLogoutDialog = false
                 authViewModel.logout()
             },
-            onDismiss = { showLogoutDialog = false }
-        )
-    }
-
-    if (showAddPasswordDialog) {
-        InChatActionDialog(
-            title = "Add a password",
-            description = "Add a password to your existing Google account. Your InChat username, chats, messages, and account ID will stay the same.",
-            titleIcon = Icons.Outlined.Lock,
-            confirmLabel = if (addPasswordLoading) "Please wait" else "Confirm & add",
-            confirmIcon = Icons.Outlined.Lock,
-            confirmDestructive = false,
-            confirmEnabled = !addPasswordLoading,
-            dismissEnabled = !addPasswordLoading,
-            isLoading = addPasswordLoading,
-            onConfirm = {
-                when {
-                    newPassword.length < 6 -> {
-                        addPasswordError = "Password must be at least 6 characters."
-                    }
-
-                    newPassword != confirmNewPassword -> {
-                        addPasswordError = "The passwords do not match."
-                    }
-
-                    else -> {
-                        addPasswordLoading = true
-                        addPasswordError = null
-
-                        coroutineScope.launch {
-                            try {
-                                val googleIdToken = GoogleSignInHelper.getIdToken(context)
-                                authViewModel.addPasswordToGoogleAccount(
-                                    googleIdToken = googleIdToken,
-                                    password = newPassword
-                                ) { success, message ->
-                                    addPasswordLoading = false
-                                    if (success) {
-                                        hasPasswordSignIn = true
-                                        showAddPasswordDialog = false
-                                        newPassword = ""
-                                        confirmNewPassword = ""
-                                        newPasswordVisible = false
-                                        confirmNewPasswordVisible = false
-                                        passwordAddedMessage = message
-                                    } else {
-                                        addPasswordError = message
-                                            ?: "Could not add your password. Please try again."
-                                    }
-                                }
-                            } catch (e: Exception) {
-                                addPasswordLoading = false
-                                addPasswordError = e.message
-                                    ?: "We could not verify your Google account. Please try again."
-                            }
-                        }
-                    }
-                }
-            },
             onDismiss = {
-                showAddPasswordDialog = false
-                newPassword = ""
-                confirmNewPassword = ""
-                newPasswordVisible = false
-                confirmNewPasswordVisible = false
-                addPasswordError = null
-            },
-            content = {
-                Column {
-                    OutlinedTextField(
-                        colors = inChatOutlinedTextFieldColors(),
-                        value = newPassword,
-                        onValueChange = {
-                            newPassword = it
-                            addPasswordError = null
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = !addPasswordLoading,
-                        singleLine = true,
-                        label = { Text("New password") },
-                        visualTransformation = if (newPasswordVisible) {
-                            VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
-                        trailingIcon = {
-                            IconButton(
-                                onClick = { newPasswordVisible = !newPasswordVisible },
-                                enabled = !addPasswordLoading
-                            ) {
-                                Icon(
-                                    imageVector = if (newPasswordVisible) {
-                                        Icons.Default.VisibilityOff
-                                    } else {
-                                        Icons.Default.Visibility
-                                    },
-                                    contentDescription = if (newPasswordVisible) {
-                                        "Hide new password"
-                                    } else {
-                                        "Show new password"
-                                    },
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        },
-                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Password
-                        )
-                    )
-
-                    Spacer(Modifier.height(10.dp))
-
-                    OutlinedTextField(
-                        colors = inChatOutlinedTextFieldColors(),
-                        value = confirmNewPassword,
-                        onValueChange = {
-                            confirmNewPassword = it
-                            addPasswordError = null
-                        },
-                        modifier = Modifier.fillMaxWidth(),
-                        enabled = !addPasswordLoading,
-                        singleLine = true,
-                        label = { Text("Confirm password") },
-                        visualTransformation = if (confirmNewPasswordVisible) {
-                            VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
-                        trailingIcon = {
-                            IconButton(
-                                onClick = {
-                                    confirmNewPasswordVisible = !confirmNewPasswordVisible
-                                },
-                                enabled = !addPasswordLoading
-                            ) {
-                                Icon(
-                                    imageVector = if (confirmNewPasswordVisible) {
-                                        Icons.Default.VisibilityOff
-                                    } else {
-                                        Icons.Default.Visibility
-                                    },
-                                    contentDescription = if (confirmNewPasswordVisible) {
-                                        "Hide confirmation password"
-                                    } else {
-                                        "Show confirmation password"
-                                    },
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                        },
-                        keyboardOptions = androidx.compose.foundation.text.KeyboardOptions(
-                            keyboardType = androidx.compose.ui.text.input.KeyboardType.Password
-                        )
-                    )
-
-                    Spacer(Modifier.height(9.dp))
-                    Text(
-                        text = "Use at least 6 characters. You will verify your Google account before adding the password.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    addPasswordError?.let { message ->
-                        Spacer(Modifier.height(9.dp))
-                        Text(
-                            text = message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-            }
-        )
-    }
-
-    if (passwordAddedMessage != null) {
-        InChatActionDialog(
-            title = "Password added",
-            description = passwordAddedMessage.orEmpty(),
-            confirmLabel = "OK",
-            confirmIcon = Icons.Outlined.Lock,
-            confirmDestructive = false,
-            showCancel = false,
-            onConfirm = { passwordAddedMessage = null },
-            onDismiss = { passwordAddedMessage = null }
-        )
-    }
-
-    if (showDeleteDialog) {
-        InChatActionDialog(
-            title = "Delete account?",
-            description = "This permanently deletes your InChat profile, username, online status, blocked users and recent chats. You will also leave all groups.",
-            titleIcon = Icons.Outlined.DeleteForever,
-            confirmLabel = "Delete account",
-            confirmIcon = Icons.Outlined.DeleteForever,
-            confirmEnabled = !deleteLoading &&
-                (isGoogleAccount || deletePassword.isNotBlank()),
-            dismissEnabled = !deleteLoading,
-            isLoading = deleteLoading,
-            onConfirm = {
-                deleteLoading = true
-                deleteError = null
-
-                if (isGoogleAccount) {
-                    coroutineScope.launch {
-                        try {
-                            val idToken = GoogleSignInHelper.getIdToken(context)
-                            authViewModel.deleteAccountWithGoogle(idToken) { success, error ->
-                                deleteLoading = false
-                                if (success) {
-                                    showDeleteDialog = false
-                                } else {
-                                    deleteError = error ?: "Could not delete your account."
-                                }
-                            }
-                        } catch (e: Exception) {
-                            deleteLoading = false
-                            deleteError = e.message ?: "Google confirmation failed."
-                        }
-                    }
-                } else {
-                    authViewModel.deleteAccount(password = deletePassword) { success, error ->
-                        deleteLoading = false
-                        if (success) {
-                            showDeleteDialog = false
-                            deletePassword = ""
-                        } else {
-                            deleteError = error ?: "Could not delete your account."
-                        }
-                    }
+                if (!isLoggingOut) {
+                    showLogoutDialog = false
                 }
             },
-            onDismiss = {
-                showDeleteDialog = false
-                deletePassword = ""
-                deleteError = null
-            },
-            content = {
-                Column {
-                    Text(
-                        text = "Groups with at least two members remaining stay active, with ownership transferred when needed. A two-person group is removed for everyone. One-to-one conversations remain in other participants' accounts.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-
-                    Spacer(Modifier.height(14.dp))
-
-                    if (isGoogleAccount) {
-                        Text(
-                            text = "Verify this action with your Google account.",
-                            style = MaterialTheme.typography.bodyMedium
-                        )
-                    } else {
-                        OutlinedTextField(
-                            colors = inChatOutlinedTextFieldColors(),
-                            value = deletePassword,
-                            onValueChange = {
-                                deletePassword = it
-                                deleteError = null
-                            },
-                            enabled = !deleteLoading,
-                            modifier = Modifier.fillMaxWidth(),
-                            singleLine = true,
-                            label = { Text("Password") },
-                            placeholder = { Text("Enter your password") },
-                            visualTransformation = PasswordVisualTransformation()
-                        )
-                    }
-
-                    deleteError?.let { message ->
-                        Spacer(Modifier.height(8.dp))
-                        Text(
-                            text = message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error
-                        )
-                    }
-                }
-            }
         )
     }
+}
+
+private data class SettingsSearchEntry(
+    val title: String,
+    val subtitle: String,
+    val keywords: List<String>,
+    val icon: ImageVector,
+    val onClick: () -> Unit,
+)
+
+private fun areAppNotificationsAllowed(context: android.content.Context): Boolean {
+    if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) return false
+    return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.POST_NOTIFICATIONS,
+        ) == PackageManager.PERMISSION_GRANTED
+    } else {
+        true
+    }
+}
+
+private fun formatMediaBytes(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format(Locale.US, "%.0f KB", kb)
+    return String.format(Locale.US, "%.1f MB", kb / 1024.0)
 }
 
 @Composable
 private fun SettingsIconTile(
     icon: ImageVector,
-    tint: androidx.compose.ui.graphics.Color
+    tint: Color,
+    containerColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
 ) {
-    Surface(
-        modifier = Modifier.size(44.dp),
-        shape = RoundedCornerShape(14.dp),
-        color = tint.copy(alpha = 0.12f)
+    Box(
+        modifier = Modifier
+            .size(36.dp)
+            .background(containerColor, RoundedCornerShape(12.dp)),
+        contentAlignment = Alignment.Center,
     ) {
-        androidx.compose.foundation.layout.Box(
-            modifier = Modifier.fillMaxSize(),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                modifier = Modifier.size(20.dp),
-                tint = tint
-            )
-        }
-    }
-}
-
-@Composable
-private fun SettingsStatusPill(
-    label: String,
-    active: Boolean
-) {
-    Surface(
-        shape = RoundedCornerShape(50),
-        color = if (active) {
-            MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
-        } else {
-            MaterialTheme.colorScheme.surface
-        },
-        border = BorderStroke(
-            0.7.dp,
-            if (active) {
-                MaterialTheme.colorScheme.primary.copy(alpha = 0.32f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant
-            }
-        )
-    ) {
-        Text(
-            text = label,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontFamily = GoogleSansFlex,
-                fontSize = 8.sp,
-                letterSpacing = 0.45.sp
-            ),
-            color = if (active) {
-                MaterialTheme.colorScheme.primary
-            } else {
-                MaterialTheme.colorScheme.onSurfaceVariant
-            }
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            modifier = Modifier.size(19.dp),
+            tint = tint,
         )
     }
 }
 
 @Composable
-private fun SettingsSectionLabel(
-    title: String
-) {
-    Row(
+private fun SettingsSectionLabel(title: String) {
+    Text(
+        text = title,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 4.dp, end = 2.dp, bottom = 8.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Surface(
-            modifier = Modifier.size(width = 3.dp, height = 11.dp),
-            shape = RoundedCornerShape(50.dp),
-            color = MaterialTheme.colorScheme.primary
-        ) {}
-
-        Spacer(Modifier.width(8.dp))
-
-        Text(
-            text = title,
-            style = MaterialTheme.typography.labelSmall.copy(
-                fontFamily = GoogleSansFlex,
-                fontSize = 9.sp,
-                letterSpacing = 1.05.sp,
-                fontWeight = FontWeight.Medium
-            ),
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-
-        Spacer(Modifier.weight(1f))
-
-        Surface(
-            modifier = Modifier
-                .width(26.dp)
-                .height(1.dp),
-            color = MaterialTheme.colorScheme.outlineVariant
-        ) {}
-    }
-}
-
-@Composable
-private fun CopyableSettingRow(
-    title: String,
-    value: String,
-    onCopy: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(start = 16.dp, end = 8.dp, top = 11.dp, bottom = 11.dp),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Column(modifier = Modifier.weight(1f)) {
-            Text(
-                text = title,
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-
-            Spacer(Modifier.height(4.dp))
-
-            Text(
-                text = value.ifBlank { "Unavailable" },
-                style = MaterialTheme.typography.bodyMedium.copy(
-                    fontFamily = GoogleSansFlex,
-                    fontSize = 13.sp,
-                    letterSpacing = 0.05.sp
-                ),
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-        }
-
-        IconButton(onClick = onCopy, enabled = value.isNotBlank()) {
-            Icon(
-                imageVector = Icons.Outlined.ContentCopy,
-                contentDescription = "Copy $title",
-                modifier = Modifier.size(17.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-    }
+            .padding(start = 6.dp, bottom = 8.dp),
+        style = MaterialTheme.typography.labelLarge.copy(
+            fontFamily = GoogleSansFlex,
+            fontWeight = FontWeight.SemiBold,
+        ),
+        color = MaterialTheme.colorScheme.primary,
+    )
 }
 
 @Composable
 private fun SettingsNavigationRow(
     icon: ImageVector,
+    iconTint: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    iconContainerColor: Color = MaterialTheme.colorScheme.surfaceContainerHigh,
     title: String,
     description: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
 ) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(20.dp))
             .clickable(onClick = onClick),
-        shape = RoundedCornerShape(19.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        border = BorderStroke(
-            width = 0.8.dp,
-            color = MaterialTheme.colorScheme.outlineVariant
-        )
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        tonalElevation = 0.dp,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 15.dp, vertical = 15.dp),
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 16.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             SettingsIconTile(
                 icon = icon,
-                tint = MaterialTheme.colorScheme.primary
+                tint = iconTint,
+                containerColor = iconContainerColor,
             )
-
             Spacer(Modifier.width(12.dp))
-
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = title,
                     style = MaterialTheme.typography.titleSmall.copy(
                         fontFamily = GoogleSansFlex,
-                        fontSize = 14.sp
+                        fontSize = 14.sp,
                     ),
                     fontWeight = FontWeight.Medium,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
                 )
-
-                Spacer(Modifier.height(4.dp))
-
+                Spacer(Modifier.height(3.dp))
                 Text(
                     text = description,
                     style = MaterialTheme.typography.bodySmall.copy(
                         fontFamily = GoogleSansFlex,
                         fontSize = 12.sp,
-                        lineHeight = 17.sp
+                        lineHeight = 17.sp,
                     ),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
-
             Spacer(Modifier.width(10.dp))
-
             Icon(
                 imageVector = Icons.Outlined.ChevronRight,
                 contentDescription = "Open $title",
                 modifier = Modifier.size(19.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-    }
-}
-
-@Composable
-private fun SettingsActionRow(
-    icon: ImageVector,
-    title: String,
-    subtitle: String,
-    destructive: Boolean,
-    onClick: () -> Unit
-) {
-    val accent = if (destructive) {
-        MaterialTheme.colorScheme.error
-    } else {
-        MaterialTheme.colorScheme.primary
-    }
-
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick),
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        border = BorderStroke(
-            0.8.dp,
-            if (destructive) {
-                MaterialTheme.colorScheme.error.copy(alpha = 0.35f)
-            } else {
-                MaterialTheme.colorScheme.outlineVariant
-            }
-        )
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            SettingsIconTile(
-                icon = icon,
-                tint = accent
-            )
-
-            Spacer(Modifier.width(12.dp))
-
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = FontWeight.Medium,
-                    color = accent
-                )
-
-                Spacer(Modifier.height(3.dp))
-
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-
-            Spacer(Modifier.width(8.dp))
-
-            Icon(
-                imageVector = Icons.Outlined.ChevronRight,
-                contentDescription = null,
-                modifier = Modifier.size(18.dp),
-                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
     }

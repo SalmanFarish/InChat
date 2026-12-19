@@ -171,8 +171,9 @@ internal class CloudflareOlmRelayStore(
         require(DELIVERY_PATTERN.matches(deliveryId)) { "Delivery ID has an invalid format." }
         val senderUid = fields["senderUid"] as? String
             ?: error("Encrypted delivery sender account is missing.")
-        require(fields.keys == DIRECT_INBOX_FIELDS || fields.keys == GROUP_INBOX_FIELDS ||
-            fields.keys == LEGACY_DIRECT_INBOX_FIELDS || fields.keys == LEGACY_GROUP_INBOX_FIELDS) {
+        val payloadFields = fields.keys - "createdAt"
+        require(payloadFields == DIRECT_INBOX_FIELDS || payloadFields == GROUP_INBOX_FIELDS ||
+            payloadFields == LEGACY_DIRECT_INBOX_FIELDS || payloadFields == LEGACY_GROUP_INBOX_FIELDS) {
             "Encrypted delivery contains missing or unexpected routing fields."
         }
         require(UID_PATTERN.matches(senderUid)) { "Sender account ID has an invalid format." }
@@ -184,14 +185,14 @@ internal class CloudflareOlmRelayStore(
         require(MESSAGE_PATTERN.matches(fields["messageId"] as? String ?: "")) {
             "Message ID has an invalid format."
         }
-        require(fields["conversationType"] == if (fields.keys == GROUP_INBOX_FIELDS || fields.keys == LEGACY_GROUP_INBOX_FIELDS) "group" else "direct") {
+        require(fields["conversationType"] == if (payloadFields == GROUP_INBOX_FIELDS || payloadFields == LEGACY_GROUP_INBOX_FIELDS) "group" else "direct") {
             "Encrypted delivery conversation type does not match its routing fields."
         }
 
         // senderUid is authenticated from the Firebase ID token by the
         // Worker and is intentionally not accepted as a client body field.
         val body = JSONObject()
-        fields.filterKeys { it != "senderUid" }
+        fields.filterKeys { it != "senderUid" && it != "createdAt" }
             .forEach { (key, value) -> body.put(key, value) }
         body.put("deliveryId", deliveryId)
         body.put("recipientUid", recipientUid)

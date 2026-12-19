@@ -9,6 +9,7 @@ data class Message(
     val replyTo: ReplyTo? = null,
     val reactions: Map<String, String> = emptyMap(),
     val edited: Boolean = false,
+    val forwarded: Boolean = false,
     val attachment: Attachment? = null,
     val systemEvent: String = "",
     val workerProcessed: WorkerProcessedReceipt? = null

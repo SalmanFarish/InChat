@@ -1,11 +1,14 @@
 package com.example.inchat.ui.auth
 
 import android.app.Application
+import android.content.Context
 import android.util.Log
 import android.util.Patterns
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.inchat.InChatApplication
 import com.example.inchat.crypto.DeviceIdentityRepository
+import com.example.inchat.data.repository.CloudflareWorkerConfig
 import com.example.inchat.data.repository.UserRepository
 import com.example.inchat.data.repository.UsernameAlreadyTakenException
 import com.example.inchat.data.worker.FcmTokenRegistrationWorker
@@ -17,9 +20,15 @@ import java.net.URL
 import java.net.HttpURLConnection
 import org.json.JSONObject
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import com.google.firebase.FirebaseApp
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.FirebaseTooManyRequestsException
+import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthRecentLoginRequiredException
 import com.google.firebase.auth.FirebaseAuthUserCollisionException
 import com.google.firebase.auth.FirebaseAuthWeakPasswordException
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -55,6 +64,20 @@ sealed interface AuthUiState {
 class AuthViewModel(
     application: Application
 ) : AndroidViewModel(application) {
+
+    private data class CachedAuthProfile(
+        val username: String,
+        val displayName: String,
+        val bio: String
+    )
+
+    private companion object {
+        const val AUTH_SESSION_CACHE_PREFS = "inchat_auth_session_cache"
+        const val KEY_CACHED_PROFILE_UID = "profile_uid"
+        const val KEY_CACHED_PROFILE_USERNAME = "profile_username"
+        const val KEY_CACHED_PROFILE_DISPLAY_NAME = "profile_display_name"
+        const val KEY_CACHED_PROFILE_BIO = "profile_bio"
+    }
 
     private val auth =
         FirebaseAuth.getInstance()
@@ -106,6 +129,13 @@ class AuthViewModel(
             StateFlow<String> =
         _currentUserId.asStateFlow()
 
+    private val _isLoggingOut =
+        MutableStateFlow(false)
+
+    val isLoggingOut:
+            StateFlow<Boolean> =
+        _isLoggingOut.asStateFlow()
+
     init {
         bootstrap()
     }
@@ -138,6 +168,51 @@ class AuthViewModel(
 
         _bio.value =
             bio
+
+        if (auth.currentUser?.uid == uid) {
+            getApplication<Application>()
+                .getSharedPreferences(
+                    AUTH_SESSION_CACHE_PREFS,
+                    Context.MODE_PRIVATE
+                )
+                .edit()
+                .putString(KEY_CACHED_PROFILE_UID, uid)
+                .putString(KEY_CACHED_PROFILE_USERNAME, username)
+                .putString(KEY_CACHED_PROFILE_DISPLAY_NAME, displayName.ifBlank { username })
+                .putString(KEY_CACHED_PROFILE_BIO, bio)
+                .apply()
+        }
+    }
+
+    private fun readCachedAuthProfile(uid: String): CachedAuthProfile? {
+        if (uid.isBlank()) return null
+
+        val preferences = getApplication<Application>()
+            .getSharedPreferences(
+                AUTH_SESSION_CACHE_PREFS,
+                Context.MODE_PRIVATE
+            )
+
+        if (preferences.getString(KEY_CACHED_PROFILE_UID, null) != uid) {
+            return null
+        }
+
+        val cachedUsername = preferences
+            .getString(KEY_CACHED_PROFILE_USERNAME, null)
+            .orEmpty()
+
+        if (cachedUsername.isBlank()) return null
+
+        return CachedAuthProfile(
+            username = cachedUsername,
+            displayName = preferences
+                .getString(KEY_CACHED_PROFILE_DISPLAY_NAME, null)
+                .orEmpty()
+                .ifBlank { cachedUsername },
+            bio = preferences
+                .getString(KEY_CACHED_PROFILE_BIO, null)
+                .orEmpty()
+        )
     }
 
     private fun applyUserProfile(
@@ -166,6 +241,31 @@ class AuthViewModel(
      * =========================================================
      */
     private fun bootstrap() {
+        /*
+         * Restore a returning account before the first Compose frame whenever
+         * Firebase has already restored its session and a matching local
+         * profile is available. This avoids briefly rendering the startup
+         * loading screen on normal repeat launches.
+         */
+        val immediatelyRestoredUser = auth.currentUser
+        if (immediatelyRestoredUser != null) {
+            val googleUser = isGoogleUser(immediatelyRestoredUser)
+            val isAllowedAccount = googleUser ||
+                !immediatelyRestoredUser.email.orEmpty()
+                    .endsWith("@inchat.app", ignoreCase = true)
+            val hasValidCachedSession = googleUser ||
+                immediatelyRestoredUser.isEmailVerified
+
+            if (
+                isAllowedAccount &&
+                hasValidCachedSession &&
+                readCachedAuthProfile(immediatelyRestoredUser.uid) != null
+            ) {
+                initializeAuthenticatedSession(immediatelyRestoredUser)
+                return
+            }
+        }
+
         viewModelScope.launch {
             try {
                 var restoredUser = auth.currentUser
@@ -293,6 +393,33 @@ class AuthViewModel(
             return
         }
 
+        /*
+         * Returning accounts can use the last successfully loaded profile
+         * immediately. Firebase profile validation and refresh continue in
+         * the background, so opening the app does not wait for a database
+         * round trip on every cold start.
+         */
+        val cachedProfile = readCachedAuthProfile(uid)
+        if (cachedProfile != null) {
+            applyUserProfile(
+                uid = uid,
+                username = cachedProfile.username,
+                displayName = cachedProfile.displayName,
+                bio = cachedProfile.bio
+            )
+
+            _uiState.value = AuthUiState.LoggedIn(
+                uid = uid,
+                username = cachedProfile.username
+            )
+
+            (getApplication<Application>() as? InChatApplication)
+                ?.ensureEncryptedMessagingProvisioned(uid)
+            registerFcmToken(uid)
+            refreshUserProfile(uid)
+            return
+        }
+
         viewModelScope.launch {
 
             try {
@@ -302,6 +429,8 @@ class AuthViewModel(
                         .getUserByIdFast(
                             uid
                         )
+
+                if (auth.currentUser?.uid != uid) return@launch
 
                 if (
                     user != null &&
@@ -330,6 +459,9 @@ class AuthViewModel(
                             username =
                                 user.username
                         )
+
+                    (getApplication<Application>() as? InChatApplication)
+                        ?.ensureEncryptedMessagingProvisioned(user.uid)
 
                     registerFcmToken(
                         user.uid
@@ -452,6 +584,8 @@ class AuthViewModel(
                             uid
                         )
 
+                if (auth.currentUser?.uid != uid) return@launch
+
                 if (
                     cachedUser != null &&
                     cachedUser.username.isNotBlank()
@@ -488,6 +622,8 @@ class AuthViewModel(
                             .getUserById(
                                 uid
                             )
+
+                    if (auth.currentUser?.uid != uid) return@launch
 
                     if (
                         serverUser == null ||
@@ -555,9 +691,22 @@ class AuthViewModel(
      * =========================================================
      */
     fun applySavedProfileState(
+        username: String? = null,
         displayName: String,
         bio: String
     ) {
+        val cleanUsername = username
+            ?.trim()
+            ?.lowercase(Locale.ROOT)
+            ?.takeIf { it.isNotBlank() }
+
+        if (cleanUsername != null && cleanUsername != _username.value) {
+            _username.value = cleanUsername
+            val currentState = _uiState.value
+            if (currentState is AuthUiState.LoggedIn) {
+                _uiState.value = currentState.copy(username = cleanUsername)
+            }
+        }
 
         _displayName.value =
             displayName
@@ -568,6 +717,30 @@ class AuthViewModel(
 
         _bio.value =
             bio.trim()
+
+        persistCurrentProfileCache()
+    }
+
+    private fun persistCurrentProfileCache() {
+        val uid = _currentUserId.value
+        val cachedUsername = _username.value
+        if (
+            uid.isBlank() ||
+            cachedUsername.isBlank() ||
+            auth.currentUser?.uid != uid
+        ) return
+
+        getApplication<Application>()
+            .getSharedPreferences(
+                AUTH_SESSION_CACHE_PREFS,
+                Context.MODE_PRIVATE
+            )
+            .edit()
+            .putString(KEY_CACHED_PROFILE_UID, uid)
+            .putString(KEY_CACHED_PROFILE_USERNAME, cachedUsername)
+            .putString(KEY_CACHED_PROFILE_DISPLAY_NAME, _displayName.value)
+            .putString(KEY_CACHED_PROFILE_BIO, _bio.value)
+            .apply()
     }
 
     /*
@@ -650,6 +823,8 @@ class AuthViewModel(
 
                     _bio.value =
                         cleanBio
+
+                    persistCurrentProfileCache()
 
                     onResult(
                         true,
@@ -914,6 +1089,35 @@ class AuthViewModel(
         }
     }
 
+    fun checkEmailVerificationSilently(
+        onComplete: (Boolean) -> Unit
+    ) {
+        val firebaseUser = auth.currentUser
+        if (firebaseUser == null) {
+            onComplete(false)
+            return
+        }
+
+        viewModelScope.launch {
+            try {
+                firebaseUser.reload().await()
+                val refreshedUser = auth.currentUser ?: firebaseUser
+
+                if (refreshedUser.isEmailVerified) {
+                    initializeAuthenticatedSession(refreshedUser)
+                    onComplete(true)
+                } else {
+                    onComplete(false)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: Exception) {
+                Log.d("AuthViewModel", "Silent email verification poll skipped: ${e.message}")
+                onComplete(false)
+            }
+        }
+    }
+
     fun checkEmailVerification(
         onResult: (Boolean, String?) -> Unit
     ) {
@@ -981,6 +1185,68 @@ class AuthViewModel(
         }
     }
 
+    fun changePassword(
+        currentPassword: String,
+        newPassword: String,
+        onResult: (Boolean, String?) -> Unit
+    ) {
+        val firebaseUser = auth.currentUser
+        val email = firebaseUser?.email?.trim().orEmpty()
+        if (firebaseUser == null || email.isBlank()) {
+            onResult(false, "You are not logged in.")
+            return
+        }
+
+        if (!hasPasswordSignIn()) {
+            onResult(false, "This account does not have a password set.")
+            return
+        }
+
+        if (currentPassword.isEmpty()) {
+            onResult(false, "Enter your current password.")
+            return
+        }
+
+        if (newPassword.length < 6) {
+            onResult(false, "New password must be at least 6 characters.")
+            return
+        }
+
+        if (newPassword == currentPassword) {
+            onResult(false, "New password must be different from your current password.")
+            return
+        }
+
+        viewModelScope.launch {
+            try {
+                val credential = EmailAuthProvider.getCredential(email, currentPassword)
+                firebaseUser.reauthenticate(credential).await()
+                firebaseUser.updatePassword(newPassword).await()
+                onResult(true, "Your password has been updated.")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (e: FirebaseAuthInvalidCredentialsException) {
+                onResult(false, "Current password is incorrect.")
+            } catch (e: FirebaseAuthWeakPasswordException) {
+                onResult(false, "New password is too weak. Choose a stronger password.")
+            } catch (e: FirebaseAuthRecentLoginRequiredException) {
+                onResult(false, "For security, please log in again and retry changing your password.")
+            } catch (e: Exception) {
+                Log.e("AuthViewModel", "Password change failed", e)
+                val msg = e.message.orEmpty()
+                val friendly = when {
+                    msg.contains("TOO_MANY_ATTEMPTS_TRY_LATER", ignoreCase = true) ->
+                        "Too many attempts. Please wait and try again."
+                    msg.contains("password", ignoreCase = true) &&
+                        msg.contains("invalid", ignoreCase = true) ->
+                        "Current password is incorrect."
+                    else -> "Could not update your password. Please try again."
+                }
+                onResult(false, friendly)
+            }
+        }
+    }
+
     fun deleteAccount(
         password: String,
         onResult:
@@ -1010,7 +1276,7 @@ class AuthViewModel(
             return
         }
 
-        if (usesGoogleSignIn()) {
+        if (!hasPasswordSignIn()) {
             onResult(
                 false,
                 "Confirm account deletion with Google."
@@ -1207,18 +1473,20 @@ class AuthViewModel(
 
         val message =
             when {
-                error.message
-                    ?.contains(
-                        "password",
-                        ignoreCase = true
-                    ) == true ->
+                error is FirebaseAuthInvalidCredentialsException ||
+                    error.message
+                        ?.contains(
+                            "password",
+                            ignoreCase = true
+                        ) == true ->
                     "Incorrect password."
 
-                error.message
-                    ?.contains(
-                        "recent",
-                        ignoreCase = true
-                    ) == true ->
+                error is FirebaseAuthRecentLoginRequiredException ||
+                    error.message
+                        ?.contains(
+                            "recent",
+                            ignoreCase = true
+                        ) == true ->
                     "Please sign in again and try deleting the account."
 
                 else ->
@@ -1385,11 +1653,11 @@ class AuthViewModel(
         viewModelScope.launch {
 
             val username =
-                rawUsername.trim()
+                rawUsername.trim().lowercase(Locale.ROOT)
 
             if (
                 !username.matches(
-                    Regex("^[a-zA-Z0-9_.]{3,20}$")
+                    Regex("^[a-z0-9_.]{3,20}$")
                 )
             ) {
                 onResult(
@@ -1563,7 +1831,7 @@ class AuthViewModel(
     ) {
         viewModelScope.launch {
             val email = rawEmail.trim().lowercase(Locale.ROOT)
-            val username = rawUsername.trim()
+            val username = rawUsername.trim().lowercase(Locale.ROOT)
 
             if (
                 email.length > 254 ||
@@ -1580,7 +1848,7 @@ class AuthViewModel(
 
             if (
                 !username.matches(
-                    Regex("^[a-zA-Z0-9_.]{3,20}$")
+                    Regex("^[a-z0-9_.]{3,20}$")
                 )
             ) {
                 onResult("Username must be 3-20 characters: letters, numbers, _ or .")
@@ -1647,6 +1915,8 @@ class AuthViewModel(
                     )
 
                 if (saveResult.isFailure) {
+                    val saveErr = saveResult.exceptionOrNull()
+                    Log.e("AuthViewModel", "Registration saveUser failed", saveErr)
                     rollbackRegistration(
                         username = username,
                         uid = uid,
@@ -1689,6 +1959,23 @@ class AuthViewModel(
                 onResult("An account with this email address already exists.")
             } catch (e: FirebaseAuthWeakPasswordException) {
                 onResult("Password is too weak. Use a stronger password.")
+            } catch (e: FirebaseAuthInvalidCredentialsException) {
+                onResult("Enter a valid email address.")
+            } catch (e: FirebaseNetworkException) {
+                onResult("Check your internet connection and try again.")
+            } catch (e: FirebaseTooManyRequestsException) {
+                onResult("Too many attempts. Please wait a bit and try again.")
+            } catch (e: FirebaseAuthException) {
+                Log.e("AuthViewModel", "Registration auth error: ${e.errorCode}", e)
+                val uid = createdUid
+                if (uid != null) {
+                    rollbackRegistration(
+                        username = username,
+                        uid = uid,
+                        usernameClaimed = usernameClaimed
+                    )
+                }
+                onResult("Registration failed (${e.errorCode}). Please try again.")
             } catch (e: Exception) {
                 Log.e("AuthViewModel", "Registration failed", e)
 
@@ -1739,6 +2026,81 @@ class AuthViewModel(
 
         /*
      * =========================================================
+     * PASSKEY CUSTOM TOKEN LOGIN
+     * =========================================================
+     */
+    suspend fun getCurrentIdToken(forceRefresh: Boolean = false): String {
+        val user = auth.currentUser
+            ?: throw IllegalStateException("Please sign in first.")
+        return user.getIdToken(forceRefresh).await().token
+            ?: throw IllegalStateException("Could not verify your session.")
+    }
+
+    fun signInWithPasskeyCustomToken(
+        customToken: String,
+        onResult: (String?) -> Unit
+    ) {
+        viewModelScope.launch {
+            if (customToken.isBlank()) {
+                onResult("Passkey sign-in failed. Please try again.")
+                return@launch
+            }
+            try {
+                val result = auth.signInWithCustomToken(customToken).await()
+                val signedInUser = result.user ?: auth.currentUser
+                if (signedInUser == null) {
+                    onResult("Passkey sign-in failed. Please try again.")
+                    return@launch
+                }
+
+                runCatching { signedInUser.reload().await() }
+                val firebaseUser = auth.currentUser ?: signedInUser
+
+                if (
+                    !isGoogleUser(firebaseUser) &&
+                    !firebaseUser.isEmailVerified
+                ) {
+                    _currentUserId.value = firebaseUser.uid
+                    _uiState.value = AuthUiState.NeedsEmailVerification(
+                        uid = firebaseUser.uid,
+                        email = firebaseUser.email.orEmpty()
+                    )
+                    onResult(null)
+                    return@launch
+                }
+
+                val uid = firebaseUser.uid
+                val user = userRepository.getUserById(uid)
+                if (user == null || user.username.isBlank()) {
+                    auth.signOut()
+                    clearLocalAuthState()
+                    onResult("This account is incomplete. Please create a new account or contact support.")
+                    return@launch
+                }
+
+                applyUserProfile(
+                    uid = uid,
+                    username = user.username,
+                    displayName = user.displayName,
+                    bio = user.bio
+                )
+                _uiState.value = AuthUiState.LoggedIn(
+                    uid = uid,
+                    username = user.username
+                )
+                (getApplication<Application>() as? InChatApplication)
+                    ?.ensureEncryptedMessagingProvisioned(uid)
+                registerFcmToken(uid)
+                onResult(null)
+            } catch (e: Exception) {
+                Log.e("AuthViewModel", "Passkey sign-in failed", e)
+                onResult("Passkey sign-in failed. Please try again.")
+            }
+        }
+    }
+
+        /*
+     * =========================================================
      * LOGIN
      * =========================================================
      */
@@ -1748,24 +2110,45 @@ class AuthViewModel(
         onResult: (String?) -> Unit
     ) {
         viewModelScope.launch {
-            val email = rawEmail.trim().lowercase(Locale.ROOT)
+            val trimmedInput = rawEmail.trim()
 
-            if (email.isBlank() || password.isBlank()) {
-                onResult("Enter your email address and password.")
+            if (trimmedInput.isBlank() || password.isBlank()) {
+                onResult("Enter your email or username and password.")
                 return@launch
             }
 
-            if (
-                email.length > 254 ||
-                !Patterns.EMAIL_ADDRESS.matcher(email).matches()
-            ) {
-                onResult("Enter a valid email address.")
-                return@launch
-            }
+            val isUsernameLogin = !trimmedInput.contains("@") ||
+                (trimmedInput.startsWith("@") && !trimmedInput.drop(1).contains("@"))
 
-            if (email.endsWith("@inchat.app", ignoreCase = true)) {
-                onResult("That is an old InChat test account. Create a new account with a real email address.")
-                return@launch
+            val email = if (isUsernameLogin) {
+                val username = trimmedInput.removePrefix("@").lowercase(Locale.ROOT)
+                if (!username.matches(Regex("^[a-z0-9_.]{3,20}$"))) {
+                    onResult("Enter a valid email address or username.")
+                    return@launch
+                }
+
+                when (val resolution = resolveEmailForUsernameLogin(username, password)) {
+                    is UsernameLoginResolution.Success -> resolution.email
+                    is UsernameLoginResolution.Failure -> {
+                        onResult(resolution.message)
+                        return@launch
+                    }
+                }
+            } else {
+                val cleanEmail = trimmedInput.lowercase(Locale.ROOT)
+                if (
+                    cleanEmail.length > 254 ||
+                    !Patterns.EMAIL_ADDRESS.matcher(cleanEmail).matches()
+                ) {
+                    onResult("Enter a valid email address or username.")
+                    return@launch
+                }
+
+                if (cleanEmail.endsWith("@inchat.app", ignoreCase = true)) {
+                    onResult("That is an old InChat test account. Create a new account with a real email address.")
+                    return@launch
+                }
+                cleanEmail
             }
 
             try {
@@ -1854,12 +2237,85 @@ class AuthViewModel(
                         username = user.username
                     )
 
+                (getApplication<Application>() as? InChatApplication)
+                    ?.ensureEncryptedMessagingProvisioned(uid)
                 registerFcmToken(uid)
                 onResult(null)
             } catch (e: Exception) {
                 Log.e("AuthViewModel", "Login failed", e)
-                onResult("Invalid email address or password.")
+                onResult("Invalid email, username, or password.")
             }
+        }
+    }
+
+    private sealed interface UsernameLoginResolution {
+        data class Success(val email: String) : UsernameLoginResolution
+        data class Failure(val message: String) : UsernameLoginResolution
+    }
+
+    private suspend fun resolveEmailForUsernameLogin(
+        username: String,
+        password: String
+    ): UsernameLoginResolution = withContext(Dispatchers.IO) {
+        if (!CloudflareWorkerConfig.isConfigured) {
+            return@withContext UsernameLoginResolution.Failure(
+                "Username sign-in is unavailable right now. Use your email address instead."
+            )
+        }
+
+        val endpoint = URL("${CloudflareWorkerConfig.API_BASE_URL}/auth/login-with-username")
+        var connection: HttpURLConnection? = null
+        try {
+            connection = (endpoint.openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 10_000
+                readTimeout = 15_000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            }
+
+            val payload = JSONObject()
+                .put("username", username)
+                .put("password", password)
+                .toString()
+
+            connection.outputStream.use { output ->
+                output.write(payload.toByteArray(Charsets.UTF_8))
+            }
+
+            val status = connection.responseCode
+            val stream = if (status in 200..299) connection.inputStream else connection.errorStream
+            val bodyText = stream?.bufferedReader()?.use { it.readText() }.orEmpty()
+            val bodyJson = runCatching { JSONObject(bodyText) }.getOrNull()
+
+            if (status in 200..299) {
+                val resolvedEmail = bodyJson?.optString("email").orEmpty().trim().lowercase(Locale.ROOT)
+                return@withContext if (resolvedEmail.isNotBlank()) {
+                    UsernameLoginResolution.Success(resolvedEmail)
+                } else {
+                    UsernameLoginResolution.Failure("Invalid username or password.")
+                }
+            }
+
+            val serverError = bodyJson?.optString("error").orEmpty().trim()
+            UsernameLoginResolution.Failure(
+                serverError.ifBlank {
+                    if (status == 401) {
+                        "Invalid username or password."
+                    } else {
+                        "Could not sign in right now. Please try again."
+                    }
+                }
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w("AuthViewModel", "Username login lookup failed", error)
+            UsernameLoginResolution.Failure(
+                "Could not reach the sign-in service. Check your internet connection and try again."
+            )
+        } finally {
+            connection?.disconnect()
         }
     }
 
@@ -1869,35 +2325,48 @@ class AuthViewModel(
      * =========================================================
      */
     fun logout() {
+        if (_isLoggingOut.value) return
+        _isLoggingOut.value = true
+
         val uid = _currentUserId.value
+        com.example.inchat.ui.chat.ChatLockStore.clearSessionUnlocks(uid.ifBlank { null })
+        com.example.inchat.ui.chat.ChatViewModel.clearTimelineCacheForUser(uid)
+        com.example.inchat.notification.InAppNotificationCenter.dismiss()
 
         viewModelScope.launch {
-            if (uid.isNotBlank()) {
-                // Prevent a queued token-refresh worker from restoring the
-                // account's private token after logout cleanup has started.
-                FcmTokenRegistrationWorker.cancel(
-                    context = getApplication<Application>(),
-                    uid = uid
-                )
+            try {
+                if (uid.isNotBlank()) {
+                    // Prevent a queued token-refresh worker from restoring the
+                    // account's private token after logout cleanup has started.
+                    FcmTokenRegistrationWorker.cancel(
+                        context = getApplication<Application>(),
+                        uid = uid
+                    )
 
-                val olmDeviceId = runCatching {
-                    DeviceIdentityRepository(getApplication<Application>())
-                        .existingDeviceIdForDelivery()
-                }.getOrNull()
+                    val olmDeviceId = runCatching {
+                        DeviceIdentityRepository(getApplication<Application>())
+                            .existingDeviceIdForDelivery()
+                    }.getOrNull()
 
-                userRepository
-                    .clearFcmToken(uid, olmDeviceId)
-                    .onFailure { error ->
-                        Log.w(
-                            "AuthViewModel",
-                            "Could not fully clear notification registration during logout.",
-                            error
-                        )
+                    // Cap network cleanup so logout never leaves the user waiting
+                    // indefinitely on a slow or offline connection.
+                    withTimeoutOrNull(1_500L) {
+                        userRepository
+                            .clearFcmToken(uid, olmDeviceId)
+                            .onFailure { error ->
+                                Log.w(
+                                    "AuthViewModel",
+                                    "Could not fully clear notification registration during logout.",
+                                    error
+                                )
+                            }
                     }
+                }
+            } finally {
+                auth.signOut()
+                clearLocalAuthState()
+                _isLoggingOut.value = false
             }
-
-            auth.signOut()
-            clearLocalAuthState()
         }
     }
 
@@ -1907,6 +2376,15 @@ class AuthViewModel(
      * =========================================================
      */
     private fun clearLocalAuthState() {
+
+        getApplication<Application>()
+            .getSharedPreferences(
+                AUTH_SESSION_CACHE_PREFS,
+                Context.MODE_PRIVATE
+            )
+            .edit()
+            .clear()
+            .apply()
 
         _username.value =
             ""

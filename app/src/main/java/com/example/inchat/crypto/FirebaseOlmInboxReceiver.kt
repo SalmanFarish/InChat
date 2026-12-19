@@ -31,7 +31,9 @@ internal class FirebaseOlmInboxReceiver(
     private val clock: () -> Long = System::currentTimeMillis,
     private val onAcknowledgementStored: suspend (FirebaseOlmInboxItem) -> Unit = {},
 ) {
-    suspend fun receivePending(): FirebaseOlmInboxReceiveResult = RECEIVE_MUTEX.withLock {
+    suspend fun receivePending(
+        onReceiptsStaged: (suspend () -> Unit)? = null,
+    ): FirebaseOlmInboxReceiveResult = RECEIVE_MUTEX.withLock {
         val items = transport.readMyDeviceInbox(deviceId)
 
         suspend fun acknowledgeAndRemove(item: FirebaseOlmInboxItem) {
@@ -102,10 +104,17 @@ internal class FirebaseOlmInboxReceiver(
 
         // Only local Room registration is ordered. Network ACK/removal remains
         // concurrent and bounded so a slow relay operation cannot hold up
-        // unrelated, already-durable envelopes in this page.
+        // unrelated, already-durable envelopes in this page. When provided,
+        // decrypt/commit runs concurrently as soon as receipts are staged so
+        // the UI updates without waiting for remote ACK/delete round trips.
         val nextIndex = AtomicInteger()
         val workerCount = minOf(MAX_CONCURRENT_ITEM_HANDOFFS, stagedIndexes.size)
         coroutineScope {
+            val stagedJob = if (stagedIndexes.isNotEmpty() && onReceiptsStaged != null) {
+                async { onReceiptsStaged() }
+            } else {
+                null
+            }
             List(workerCount) {
                 async {
                     while (true) {
@@ -115,6 +124,7 @@ internal class FirebaseOlmInboxReceiver(
                     }
                 }
             }.awaitAll()
+            stagedJob?.await()
         }
 
         var stored = 0

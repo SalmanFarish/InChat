@@ -36,7 +36,9 @@ data class CachedMessageEntity(
     @ColumnInfo(defaultValue = "0")
     val isPending: Boolean = false,
     @ColumnInfo(defaultValue = "''")
-    val systemEvent: String = ""
+    val systemEvent: String = "",
+    @ColumnInfo(defaultValue = "0")
+    val forwarded: Boolean = false,
 )
 
 fun Message.toCachedEntity(
@@ -69,7 +71,8 @@ fun Message.toCachedEntity(
         attachmentSizeBytes = attachment?.sizeBytes ?: 0L,
         attachmentViewedAt = attachment?.viewedAt ?: 0L,
         isPending = isPending,
-        systemEvent = systemEvent
+        systemEvent = systemEvent,
+        forwarded = forwarded,
     )
 }
 
@@ -100,13 +103,18 @@ fun CachedMessageEntity.toMessage(): Message {
     val cachedAttachment = if (attachmentType.isBlank()) {
         null
     } else {
+        val isViewOnce = runCatching {
+            attachmentFileName.isNotBlank() &&
+                JSONObject(attachmentFileName).optBoolean("viewOnce", false)
+        }.getOrDefault(false)
         Attachment(
             type = attachmentType,
             storageKey = attachmentStorageKey,
             fileName = attachmentFileName,
             mimeType = attachmentMimeType,
             sizeBytes = attachmentSizeBytes,
-            viewedAt = attachmentViewedAt
+            viewedAt = attachmentViewedAt,
+            viewOnce = isViewOnce,
         )
     }
 
@@ -120,6 +128,7 @@ fun CachedMessageEntity.toMessage(): Message {
         reactions = parsedReactions,
         edited = edited,
         attachment = cachedAttachment,
-        systemEvent = systemEvent
+        systemEvent = systemEvent,
+        forwarded = forwarded,
     )
 }

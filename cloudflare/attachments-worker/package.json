@@ -12,6 +12,6 @@
     "smoke:deployed:mailbox": "node scripts/smoke-deployed-mailbox.mjs"
   },
   "devDependencies": {
-    "wrangler": "^4.44.0"
+    "wrangler": "^4.171.0"
   }
 }

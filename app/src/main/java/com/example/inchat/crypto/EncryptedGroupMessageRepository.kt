@@ -417,6 +417,45 @@ internal class EncryptedGroupMessageRepository(
             .flowOn(ioDispatcher)
     }
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    fun observeLatestMessageForMember(
+        ownerUserId: String,
+        groupId: String,
+        membershipSnapshots: Flow<GroupCryptoMembershipSnapshot?>,
+    ): Flow<DecryptedGroupMessage?> {
+        require(ID.matches(ownerUserId)) { "Group message owner account ID is invalid" }
+        require(ID.matches(groupId)) { "Group message group ID is invalid" }
+        requireAuthenticatedOwner(ownerUserId)
+        return combine(
+            dao.observeLatestMessage(ownerUserId, groupId),
+            membershipSnapshots,
+        ) { record, membership -> record to membership }
+            .transformLatest { (record, membership) ->
+                if (authenticatedUserId() != ownerUserId) {
+                    emit(null)
+                    return@transformLatest
+                }
+                if (
+                    record == null ||
+                    membership == null ||
+                    !membership.isValid() ||
+                    membership.groupId != groupId ||
+                    ownerUserId !in membership.memberUserIds
+                ) {
+                    emit(null)
+                    return@transformLatest
+                }
+                val decrypted = decryptGroupMessages(listOf(record)).firstOrNull()
+                currentCoroutineContext().ensureActive()
+                if (authenticatedUserId() != ownerUserId) {
+                    emit(null)
+                    return@transformLatest
+                }
+                emit(decrypted)
+            }
+            .flowOn(ioDispatcher)
+    }
+
     suspend fun getMessageForMember(
         ownerUserId: String,
         membership: GroupCryptoMembershipSnapshot,
@@ -537,6 +576,28 @@ internal class EncryptedGroupMessageRepository(
     private fun requireAuthenticatedOwner(ownerUserId: String) {
         require(authenticatedUserId() == ownerUserId) {
             "Authenticated account does not own this encrypted group message"
+        }
+    }
+
+    suspend fun searchRecentMessages(
+        ownerUserId: String,
+        query: String,
+        limit: Int = 25,
+    ): List<DecryptedGroupMessage> {
+        require(ID.matches(ownerUserId)) { "Group message owner account ID is invalid" }
+        val needle = query.trim()
+        if (needle.isEmpty()) return emptyList()
+        return withContext(ioDispatcher) {
+            requireAuthenticatedOwner(ownerUserId)
+            val rows = dao.getRecentMessagesForOwner(ownerUserId, limit = 250)
+            rows.asSequence()
+                .mapNotNull { row -> runCatching { vault.decrypt(row) }.getOrNull() }
+                .filter { msg ->
+                    val body = EncryptedMessageContentCodec.decode(msg.text).text
+                    body.contains(needle, ignoreCase = true)
+                }
+                .take(limit)
+                .toList()
         }
     }
 

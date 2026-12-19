@@ -7,12 +7,14 @@ import android.net.Uri
 import android.util.Base64
 import android.util.Log
 import com.example.inchat.data.model.User
+import com.example.inchat.ui.profile.ProfilePhotoCache
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseReference
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.MutableData
+import com.google.firebase.database.ServerValue
 import com.google.firebase.database.Transaction
 import com.google.firebase.database.ValueEventListener
 import kotlinx.coroutines.CancellationException
@@ -20,6 +22,9 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -36,6 +41,18 @@ class UsernameAlreadyTakenException :
     IllegalStateException(
         "That username is already taken"
     )
+
+class UsernameChangeCooldownException(
+    val remainingMs: Long,
+    message: String
+) : IllegalStateException(message)
+
+data class UsernameChangeRateLimitStatus(
+    val canChange: Boolean,
+    val remainingChangesInWindow: Int,
+    val nextChangeAtMs: Long?,
+    val remainingMs: Long
+)
 
 class UserRepository {
 
@@ -63,7 +80,12 @@ class UserRepository {
          * several Compose screens are alive.
          */
         private const val USER_CACHE_TTL_MS =
-            60_000L
+            5 * 60_000L
+
+        const val USERNAME_CHANGE_COOLDOWN_MS =
+            7L * 24L * 60L * 60L * 1000L
+
+        const val USERNAME_CHANGE_MAX_PER_WINDOW = 2
 
         private val userCache =
             ConcurrentHashMap<String, CachedUser>()
@@ -1108,6 +1130,16 @@ class UserRepository {
                 )
                 .await()
 
+            userCache[uid]?.let { cached ->
+                userCache[uid] = cached.copy(
+                    user = cached.user.copy(
+                        displayName = cleanDisplayName,
+                        bio = cleanBio
+                    ),
+                    cachedAt = System.currentTimeMillis()
+                )
+            }
+
             Result.success(
                 Unit
             )
@@ -1119,6 +1151,304 @@ class UserRepository {
             Result.failure(
                 e
             )
+        }
+    }
+
+    /*
+     * =========================================================
+     * USERNAME CHANGE + RATE LIMIT
+     * =========================================================
+     */
+
+    private suspend fun estimatedServerTimeMillis(): Long {
+        val offset = runCatching {
+            database.getReference(".info/serverTimeOffset")
+                .get()
+                .await()
+                .getValue(Long::class.java)
+                ?: 0L
+        }.getOrDefault(0L)
+        return System.currentTimeMillis() + offset
+    }
+
+    suspend fun getUsernameChangeRateLimitStatus(
+        uid: String
+    ): UsernameChangeRateLimitStatus {
+        if (uid.isBlank()) {
+            return UsernameChangeRateLimitStatus(
+                canChange = false,
+                remainingChangesInWindow = 0,
+                nextChangeAtMs = null,
+                remainingMs = 0L
+            )
+        }
+
+        return try {
+            val snapshot = database
+                .getReference("usernameChangeLimits")
+                .child(uid)
+                .get()
+                .await()
+
+            val windowStartAt = snapshot.child("windowStartAt")
+                .getValue(Long::class.java)
+            val changesInWindow = snapshot.child("changesInWindow")
+                .getValue(Long::class.java)
+                ?.toInt()
+                ?: 0
+
+            if (windowStartAt == null || windowStartAt <= 0L) {
+                return UsernameChangeRateLimitStatus(
+                    canChange = true,
+                    remainingChangesInWindow = USERNAME_CHANGE_MAX_PER_WINDOW,
+                    nextChangeAtMs = null,
+                    remainingMs = 0L
+                )
+            }
+
+            val serverNow = estimatedServerTimeMillis()
+            val windowEndAt = windowStartAt + USERNAME_CHANGE_COOLDOWN_MS
+            val remaining = (windowEndAt - serverNow).coerceAtLeast(0L)
+            if (remaining == 0L) {
+                return UsernameChangeRateLimitStatus(
+                    canChange = true,
+                    remainingChangesInWindow = USERNAME_CHANGE_MAX_PER_WINDOW,
+                    nextChangeAtMs = null,
+                    remainingMs = 0L
+                )
+            }
+
+            val remainingChanges = (USERNAME_CHANGE_MAX_PER_WINDOW - changesInWindow).coerceAtLeast(0)
+            UsernameChangeRateLimitStatus(
+                canChange = remainingChanges > 0,
+                remainingChangesInWindow = remainingChanges,
+                nextChangeAtMs = windowEndAt,
+                remainingMs = remaining
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            Log.w("UserRepository", "Could not read username change rate limit", error)
+            UsernameChangeRateLimitStatus(
+                canChange = true,
+                remainingChangesInWindow = USERNAME_CHANGE_MAX_PER_WINDOW,
+                nextChangeAtMs = null,
+                remainingMs = 0L
+            )
+        }
+    }
+
+    suspend fun updateUsernameAndProfile(
+        uid: String,
+        newUsername: String,
+        displayName: String,
+        bio: String
+    ): Result<String> {
+        if (uid.isBlank()) {
+            return Result.failure(IllegalArgumentException("UID cannot be blank"))
+        }
+
+        val firebaseUser = auth.currentUser
+        if (firebaseUser == null || firebaseUser.uid != uid) {
+            return Result.failure(
+                IllegalStateException("Authenticated user does not match profile owner.")
+            )
+        }
+
+        val newKey = usernameKey(newUsername)
+        if (!newKey.matches(Regex("^[a-z0-9_.]{3,20}$"))) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "Username must be 3–20 characters using letters, numbers, _ or ."
+                )
+            )
+        }
+
+        val cleanDisplayName = displayName.trim()
+        val cleanBio = bio.trim()
+        if (cleanDisplayName.length > 30) {
+            return Result.failure(
+                IllegalArgumentException("Display name must be 30 characters or less")
+            )
+        }
+        if (cleanBio.length > 160) {
+            return Result.failure(
+                IllegalArgumentException("Bio must be 160 characters or less")
+            )
+        }
+
+        return try {
+            val userSnapshot = database.getReference("users").child(uid).get().await()
+            val currentUsername = userSnapshot.child("username")
+                .getValue(String::class.java)
+                .orEmpty()
+            val oldKey = usernameKey(currentUsername)
+            val discoverable = userSnapshot.child("discoverableByUsername")
+                .getValue(Boolean::class.java) ?: true
+
+            if (newKey == oldKey) {
+                updateProfile(
+                    uid = uid,
+                    displayName = cleanDisplayName,
+                    bio = cleanBio
+                ).getOrThrow()
+                return Result.success(newKey)
+            }
+
+            val limitSnapshot = database
+                .getReference("usernameChangeLimits")
+                .child(uid)
+                .get()
+                .await()
+            val existingWindowStart = limitSnapshot.child("windowStartAt")
+                .getValue(Long::class.java)
+            val existingChangesInWindow = limitSnapshot.child("changesInWindow")
+                .getValue(Long::class.java)
+                ?.toInt()
+                ?: 0
+            val serverNow = estimatedServerTimeMillis()
+            val isNewWindow = existingWindowStart == null ||
+                existingWindowStart <= 0L ||
+                (serverNow - existingWindowStart) >= USERNAME_CHANGE_COOLDOWN_MS
+
+            if (!isNewWindow && existingChangesInWindow >= USERNAME_CHANGE_MAX_PER_WINDOW) {
+                val remainingMs = ((existingWindowStart!! + USERNAME_CHANGE_COOLDOWN_MS) - serverNow)
+                    .coerceAtLeast(0L)
+                return Result.failure(
+                    UsernameChangeCooldownException(
+                        remainingMs = remainingMs,
+                        message = "You can change your username again in ${formatCooldownDuration(remainingMs)}."
+                    )
+                )
+            }
+
+            val existingNewOwner = database.getReference("usernames")
+                .child(newKey)
+                .get()
+                .await()
+                .getValue(String::class.java)
+            if (existingNewOwner != null && existingNewOwner != uid) {
+                return Result.failure(UsernameAlreadyTakenException())
+            }
+
+            val ownerClaimRef = database.getReference("usernameClaims").child(uid)
+            val previousClaim = ownerClaimRef.get().await().getValue(String::class.java)
+            if (previousClaim == null && oldKey.isNotBlank()) {
+                ensureUsernameClaimOwnership(uid = uid, key = oldKey)
+            }
+
+            ownerClaimRef.setValue(newKey).await()
+
+            val usernameRef = database.getReference("usernames").child(newKey)
+            val usernameCommitted = try {
+                runStringClaimTransaction(usernameRef, uid)
+            } catch (error: Exception) {
+                if (oldKey.isNotBlank()) {
+                    runCatching { ownerClaimRef.setValue(oldKey).await() }
+                } else if (previousClaim != null) {
+                    runCatching { ownerClaimRef.setValue(previousClaim).await() }
+                }
+                throw error
+            }
+
+            if (!usernameCommitted) {
+                if (oldKey.isNotBlank()) {
+                    runCatching { ownerClaimRef.setValue(oldKey).await() }
+                } else if (previousClaim != null) {
+                    runCatching { ownerClaimRef.setValue(previousClaim).await() }
+                }
+                return Result.failure(UsernameAlreadyTakenException())
+            }
+
+            val updates = mutableMapOf<String, Any?>(
+                "users/$uid/username" to newKey,
+                "users/$uid/displayName" to cleanDisplayName,
+                "users/$uid/bio" to cleanBio,
+                "usernameChangeLimits/$uid/windowStartAt" to
+                    if (isNewWindow) ServerValue.TIMESTAMP else existingWindowStart,
+                "usernameChangeLimits/$uid/changesInWindow" to
+                    if (isNewWindow) 1 else (existingChangesInWindow + 1)
+            )
+
+            if (oldKey.isNotBlank() && oldKey != newKey) {
+                val oldOwner = database.getReference("usernames")
+                    .child(oldKey)
+                    .get()
+                    .await()
+                    .getValue(String::class.java)
+                if (oldOwner == uid) {
+                    updates["usernames/$oldKey"] = null
+                }
+
+                val oldPublicOwner = database.getReference("publicUsernames")
+                    .child(oldKey)
+                    .get()
+                    .await()
+                    .getValue(String::class.java)
+                if (oldPublicOwner == uid) {
+                    updates["publicUsernames/$oldKey"] = null
+                }
+            }
+
+            if (discoverable) {
+                updates["publicUsernames/$newKey"] = uid
+            }
+
+            try {
+                database.reference.updateChildren(updates).await()
+            } catch (error: Exception) {
+                runCatching {
+                    if (usernameRef.get().await().getValue(String::class.java) == uid) {
+                        usernameRef.removeValue().await()
+                    }
+                }
+                if (oldKey.isNotBlank()) {
+                    runCatching { ownerClaimRef.setValue(oldKey).await() }
+                }
+                throw error
+            }
+
+            userCache[uid]?.let { cached ->
+                userCache[uid] = cached.copy(
+                    user = cached.user.copy(
+                        username = newKey,
+                        displayName = cleanDisplayName,
+                        bio = cleanBio
+                    ),
+                    cachedAt = System.currentTimeMillis()
+                )
+            } ?: userCache.remove(uid)
+
+            Result.success(newKey)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            val message = error.message.orEmpty()
+            if (message.contains("Permission denied", ignoreCase = true)) {
+                val refreshedStatus = runCatching { getUsernameChangeRateLimitStatus(uid) }.getOrNull()
+                if (refreshedStatus != null && !refreshedStatus.canChange) {
+                    return Result.failure(
+                        UsernameChangeCooldownException(
+                            remainingMs = refreshedStatus.remainingMs,
+                            message = "You can change your username again in ${formatCooldownDuration(refreshedStatus.remainingMs)}."
+                        )
+                    )
+                }
+            }
+            Result.failure(error)
+        }
+    }
+
+    private fun formatCooldownDuration(remainingMs: Long): String {
+        val totalMinutes = ((remainingMs + 59_999L) / 60_000L).coerceAtLeast(1L)
+        val days = totalMinutes / (24L * 60L)
+        val hours = (totalMinutes % (24L * 60L)) / 60L
+        val minutes = totalMinutes % 60L
+        return when {
+            days > 0L && hours > 0L -> "${days}d ${hours}h"
+            days > 0L -> "${days}d"
+            hours > 0L -> "${hours}h"
+            else -> "${minutes}m"
         }
     }
 
@@ -1203,20 +1533,22 @@ class UserRepository {
                 PROFILE_PHOTO_PREFIX +
                         base64Data
 
-            database
-                .getReference(
-                    "users"
-                )
-                .child(
-                    uid
-                )
+            database.reference
                 .updateChildren(
-                    mapOf(
-                        "profilePhotoData" to
-                                profilePhotoData
+                    mapOf<String, Any?>(
+                        "userPhotos/$uid" to profilePhotoData,
+                        "users/$uid/profilePhotoData" to null,
                     )
                 )
                 .await()
+
+            userCache[uid]?.let { cached ->
+                userCache[uid] = cached.copy(
+                    user = cached.user.copy(profilePhotoData = profilePhotoData),
+                    cachedAt = System.currentTimeMillis()
+                )
+            }
+            ProfilePhotoCache.savePhotoForUser(uid = uid, photoValue = profilePhotoData)
 
             Result.success(
                 profilePhotoData
@@ -1377,18 +1709,22 @@ class UserRepository {
 
         return try {
 
-            database
-                .getReference(
-                    "users"
+            database.reference
+                .updateChildren(
+                    mapOf<String, Any?>(
+                        "userPhotos/$uid" to null,
+                        "users/$uid/profilePhotoData" to null,
+                    )
                 )
-                .child(
-                    uid
-                )
-                .child(
-                    "profilePhotoData"
-                )
-                .removeValue()
                 .await()
+
+            userCache[uid]?.let { cached ->
+                userCache[uid] = cached.copy(
+                    user = cached.user.copy(profilePhotoData = ""),
+                    cachedAt = System.currentTimeMillis()
+                )
+            }
+            ProfilePhotoCache.savePhotoForUser(uid = uid, photoValue = "")
 
             /*
              * Do not remove profilePhotoUrl here.
@@ -1813,6 +2149,11 @@ class UserRepository {
                 null
 
             updates[
+                "userPhotos/$uid"
+            ] =
+                null
+
+            updates[
                 "presence/$uid"
             ] =
                 null
@@ -1885,6 +2226,10 @@ class UserRepository {
 
             if (usernameOwnerClaimSnapshot.exists()) {
                 usernameOwnerClaimRef.removeValue().await()
+            }
+
+            runCatching {
+                database.getReference("usernameChangeLimits").child(uid).removeValue().await()
             }
 
             userCache.remove(
@@ -2126,6 +2471,130 @@ class UserRepository {
         return cached.user
     }
 
+    fun getCachedPhotoForUser(
+        uid: String
+    ): String {
+        if (uid.isBlank()) return ""
+        getCachedUser(uid)?.let { cached ->
+            val photo = cached.profilePhotoData.ifBlank { cached.profilePhotoUrl }
+            if (photo.isNotBlank()) return photo
+        }
+        return ProfilePhotoCache.getCachedPhotoString(uid).orEmpty()
+    }
+
+    /**
+     * Real-time observer for a user's profile (`displayName`, `username`, and
+     * photo). Emits any in-memory cached user immediately while RTDB connects,
+     * keeping `userCache` and `ProfilePhotoCache` warm with a single listener.
+     */
+    fun observeUser(uid: String): Flow<User?> {
+        if (uid.isBlank()) return kotlinx.coroutines.flow.flowOf(null)
+
+        return callbackFlow {
+            getCachedUser(uid)?.let { cached ->
+                trySend(cached)
+            }
+
+            val userRef = database.getReference("users").child(uid)
+            val listener = object : ValueEventListener {
+                override fun onDataChange(snapshot: DataSnapshot) {
+                    val rawUser = snapshot.getValue(User::class.java)
+                    if (rawUser != null) {
+                        val existingPhoto = userCache[uid]?.user?.profilePhotoData
+                            ?.ifBlank { ProfilePhotoCache.getCachedPhotoString(uid).orEmpty() }
+                            .orEmpty()
+                        val user = if (rawUser.profilePhotoData.isBlank() && existingPhoto.isNotBlank()) {
+                            rawUser.copy(profilePhotoData = existingPhoto)
+                        } else {
+                            rawUser
+                        }
+                        userCache[uid] = CachedUser(
+                            user = user,
+                            cachedAt = System.currentTimeMillis()
+                        )
+                        val photo = user.profilePhotoData.ifBlank { user.profilePhotoUrl }.trim()
+                        if (photo.isNotBlank()) {
+                            ProfilePhotoCache.savePhotoForUser(uid = uid, photoValue = photo)
+                        }
+                        trySend(user)
+                    } else {
+                        ProfilePhotoCache.savePhotoForUser(uid = uid, photoValue = "")
+                        trySend(null)
+                    }
+                }
+
+                override fun onCancelled(error: DatabaseError) {
+                    Log.w("UserRepository", "User listener cancelled for $uid: ${error.message}")
+                    close()
+                }
+            }
+
+            userRef.addValueEventListener(listener)
+            awaitClose { userRef.removeEventListener(listener) }
+        }.distinctUntilChanged()
+    }
+
+    /**
+     * Real-time observer for a user's profile photo (`profilePhotoData` with
+     * fallback to `profilePhotoUrl`). Emits the disk/memory cached value
+     * immediately on cold start and stays subscribed to RTDB so changes made on
+     * another device appear in real time.
+     */
+    fun observeUserPhoto(uid: String): Flow<String> {
+        if (uid.isBlank()) return kotlinx.coroutines.flow.flowOf("")
+
+        return callbackFlow {
+            // 1. Emit memory/disk cached photo immediately while RTDB connects.
+            val memCached = getCachedPhotoForUser(uid)
+            if (memCached.isNotBlank()) {
+                trySend(memCached)
+            } else {
+                launch {
+                    ProfilePhotoCache.getCachedPhotoStringAsync(uid)?.let { diskPhoto ->
+                        trySend(diskPhoto)
+                    }
+                }
+            }
+
+            // 2. Subscribe to the dedicated userPhotos node so photo updates
+            // don't re-download the full user profile (and vice versa).
+            val photoRef = database.getReference("userPhotos").child(uid)
+            val listener = object : ValueEventListener {
+                override fun onDataChange(snapshot: DataSnapshot) {
+                    val photoData = snapshot.getValue(String::class.java)?.trim().orEmpty()
+                    val resolved = if (photoData.isNotBlank()) {
+                        photoData
+                    } else {
+                        // Legacy fallback for accounts that haven't migrated from users/$uid/profilePhotoData yet.
+                        getCachedUser(uid)?.let { cached ->
+                            cached.profilePhotoData.ifBlank { cached.profilePhotoUrl }.trim()
+                        }.orEmpty()
+                    }
+                    if (photoData.isNotBlank()) {
+                        userCache[uid]?.let { cached ->
+                            if (cached.user.profilePhotoData != photoData) {
+                                userCache[uid] = cached.copy(
+                                    user = cached.user.copy(profilePhotoData = photoData),
+                                    cachedAt = System.currentTimeMillis()
+                                )
+                            }
+                        }
+                    }
+                    ProfilePhotoCache.savePhotoForUser(uid = uid, photoValue = resolved)
+                    trySend(resolved)
+                }
+
+                override fun onCancelled(error: DatabaseError) {
+                    Log.w("UserRepository", "User photo listener cancelled for $uid: ${error.message}")
+                    close()
+                }
+            }
+
+            photoRef.addValueEventListener(listener)
+            awaitClose { photoRef.removeEventListener(listener) }
+        }.distinctUntilChanged()
+    }
+
     suspend fun getUserByIdFast(
         uid: String
     ): User? {
@@ -2200,14 +2669,26 @@ class UserRepository {
                 }.getValue(User::class.java)
 
             if (user != null) {
+                val cachedPhoto = ProfilePhotoCache.getCachedPhotoString(uid).orEmpty()
+                val resolvedUser = if (user.profilePhotoData.isBlank() && cachedPhoto.isNotBlank()) {
+                    user.copy(profilePhotoData = cachedPhoto)
+                } else {
+                    user
+                }
                 userCache[uid] = CachedUser(
-                    user = user,
+                    user = resolvedUser,
                     cachedAt = System.currentTimeMillis()
                 )
+                val photo = resolvedUser.profilePhotoData.ifBlank { resolvedUser.profilePhotoUrl }.trim()
+                if (photo.isNotBlank()) {
+                    ProfilePhotoCache.savePhotoForUser(uid = uid, photoValue = photo)
+                }
+                lookup.complete(resolvedUser)
+                return resolvedUser
             }
 
-            lookup.complete(user)
-            user
+            lookup.complete(null)
+            null
         } catch (error: CancellationException) {
             // Wake waiting callers, but let the canceled owner stop normally.
             lookup.complete(null)
@@ -2329,7 +2810,7 @@ class UserRepository {
                         key + ""
                     )
                     .limitToFirst(
-                        safeLimit
+                        safeLimit + 1
                     )
                     .get()
                     .await()
@@ -2383,6 +2864,7 @@ class UserRepository {
                         Locale.ROOT
                     )
                 }
+                .take(safeLimit)
 
         } catch (
             e: Exception

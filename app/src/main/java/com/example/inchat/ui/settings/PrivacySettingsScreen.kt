@@ -1,6 +1,5 @@
 package com.example.inchat.ui.settings
 
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
@@ -16,21 +15,27 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.outlined.ChevronRight
 import androidx.compose.material.icons.outlined.Info
+import androidx.compose.material.icons.outlined.Lock
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
+import com.example.inchat.ui.chat.ChatLockStore
 import com.example.inchat.ui.components.InChatActionDialog
-import androidx.compose.material3.CircularProgressIndicator
+import com.example.inchat.ui.components.InChatExpressiveBackButton
+import com.example.inchat.ui.components.InChatLoadingIndicator
+import com.example.inchat.ui.theme.GoogleSansFlex
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -41,12 +46,16 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.inchat.data.model.Presence
+import com.example.inchat.data.repository.ModerationRepository
 import com.example.inchat.data.repository.PresenceRepository
 import com.example.inchat.data.repository.UserRepository
+import com.example.inchat.ui.chat.LinkPreviewStore
 import kotlinx.coroutines.launch
 
 @OptIn(
@@ -55,7 +64,8 @@ import kotlinx.coroutines.launch
 @Composable
 fun PrivacySettingsScreen(
     uid: String,
-    onBackClick: () -> Unit
+    onBackClick: () -> Unit,
+    onBlockedUsersClick: () -> Unit = {},
 ) {
 
     val repository =
@@ -68,8 +78,37 @@ fun PrivacySettingsScreen(
             UserRepository()
         }
 
+    val moderationRepository =
+        remember {
+            ModerationRepository()
+        }
+
     val coroutineScope =
         rememberCoroutineScope()
+
+    val context = LocalContext.current
+    val linkPreviewsEnabled by LinkPreviewStore.enabled.collectAsState()
+    val appLockEnabledByUid by AppLockStore.enabledByUid.collectAsState()
+    val appLockTimeoutByUid by AppLockStore.timeoutByUid.collectAsState()
+    val screenSecurityByUid by ScreenSecurityStore.enabledByUid.collectAsState()
+    LaunchedEffect(uid) {
+        AppLockStore.loadForUser(context, uid)
+        ScreenSecurityStore.loadForUser(context, uid)
+    }
+    val appLockEnabled = appLockEnabledByUid[uid] ?: false
+    val appLockTimeout = appLockTimeoutByUid[uid] ?: AppLockTimeout.IMMEDIATE
+    val screenSecurityEnabled = screenSecurityByUid[uid] ?: false
+    var showAppLockTimeoutDialog by remember { mutableStateOf(false) }
+
+    val blockedUsers by
+    moderationRepository
+        .getBlockedUsersFlow(
+            uid
+        )
+        .collectAsState(
+            initial =
+                emptyList()
+        )
 
     val presence by
     repository
@@ -316,43 +355,17 @@ fun PrivacySettingsScreen(
         topBar = {
 
             TopAppBar(
-
                 title = {
-
                     Text(
-
-                        text =
-                            "Privacy",
-
-                        fontSize =
-                            20.sp,
-
-                        fontWeight = FontWeight.Medium,
-
-                        letterSpacing =
-                            (-0.3).sp
+                        text = "Privacy",
+                        fontFamily = GoogleSansFlex,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = (-0.3).sp
                     )
                 },
-
                 navigationIcon = {
-
-                    IconButton(
-
-                        onClick =
-                            onBackClick
-                    ) {
-
-                        Icon(
-
-                            imageVector =
-                                Icons.AutoMirrored
-                                    .Filled
-                                    .ArrowBack,
-
-                            contentDescription =
-                                "Back"
-                        )
-                    }
+                    InChatExpressiveBackButton(onClick = onBackClick)
                 },
 
                 colors =
@@ -408,14 +421,10 @@ fun PrivacySettingsScreen(
         ) {
 
             item {
-                PrivacyIntro()
-            }
-
-            item {
                 PrivacySectionCard(title = "Activity status") {
                     PrivacyToggleRow(
                         title = "Last seen",
-                        description = "Show other people when you were last active.",
+                        description = "Let others see when you were last active.",
                         checked = presence.lastSeenVisible,
                         enabled = !savingVisibility,
                         onCheckedChange = { checked ->
@@ -428,12 +437,12 @@ fun PrivacySettingsScreen(
 
                     HorizontalDivider(
                         modifier = Modifier.padding(horizontal = 16.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                     )
 
                     PrivacyToggleRow(
                         title = "Online status",
-                        description = "Show other people when you are currently online.",
+                        description = "Let others see when you're online.",
                         checked = presence.onlineVisible,
                         enabled = !savingVisibility,
                         onCheckedChange = { checked ->
@@ -450,7 +459,7 @@ fun PrivacySettingsScreen(
                 PrivacySectionCard(title = "Messages") {
                     PrivacyToggleRow(
                         title = "Read receipts",
-                        description = "Let other people see when you have read their messages.",
+                        description = "Show when you've read messages.",
                         checked = readReceiptsVisible,
                         enabled = !savingReadReceipts,
                         onCheckedChange = { checked ->
@@ -460,12 +469,12 @@ fun PrivacySettingsScreen(
 
                     HorizontalDivider(
                         modifier = Modifier.padding(horizontal = 16.dp),
-                        color = MaterialTheme.colorScheme.outlineVariant
+                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
                     )
 
                     PrivacyToggleRow(
                         title = "Typing indicator",
-                        description = "Let other people see when you are typing a message.",
+                        description = "Show when you're typing.",
                         checked = typingIndicatorVisible,
                         enabled = !savingTypingIndicator,
                         onCheckedChange = { checked ->
@@ -478,10 +487,10 @@ fun PrivacySettingsScreen(
             item {
                 PrivacySectionCard(title = "Discoverability") {
                     PrivacyToggleRow(
-                        title = "Who can find me",
-                        description = "Allow other people to discover your account through username search.",
+                        title = "Username search",
+                        description = "Let others find you by username.",
                         checked = discoverableByUsername,
-                        enabled = !saving,
+                        enabled = !savingDiscoverability,
                         onCheckedChange = { checked ->
                             updateDiscoverability(checked)
                         }
@@ -490,12 +499,125 @@ fun PrivacySettingsScreen(
             }
 
             item {
-                PrivacyExplanation()
+                PrivacySectionCard(title = "Link previews") {
+                    PrivacyToggleRow(
+                        title = "Show link previews",
+                        description = "Fetch titles and summaries for HTTPS links in chats. Turning this on shares your IP address with linked websites.",
+                        checked = linkPreviewsEnabled,
+                        enabled = true,
+                        onCheckedChange = { checked ->
+                            LinkPreviewStore.setEnabled(context, checked)
+                        }
+                    )
+                }
             }
 
-            if (
-                saving
-            ) {
+            item {
+                PrivacySectionCard(title = "App lock") {
+                    PrivacyToggleRow(
+                        title = "App lock",
+                        description = "Require your fingerprint or device PIN to open InChat.",
+                        checked = appLockEnabled,
+                        enabled = true,
+                        onCheckedChange = { checked ->
+                            ChatLockStore.authenticateChatLock(
+                                context = context,
+                                title = if (checked) "Enable App Lock" else "Disable App Lock",
+                                subtitle = "Confirm your fingerprint or device PIN",
+                                onSuccess = {
+                                    AppLockStore.setEnabled(context, uid, checked)
+                                },
+                                onError = { err ->
+                                    errorMessage = err
+                                },
+                            )
+                        }
+                    )
+                    if (appLockEnabled) {
+                        HorizontalDivider(
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { showAppLockTimeoutDialog = true }
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Automatically lock",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.Medium,
+                                )
+                                Spacer(modifier = Modifier.height(3.dp))
+                                Text(
+                                    text = appLockTimeout.label,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Outlined.ChevronRight,
+                                contentDescription = "Choose auto-lock timeout",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+                }
+            }
+
+            item {
+                PrivacySectionCard(title = "Screen security") {
+                    PrivacyToggleRow(
+                        title = "Block screenshots",
+                        description = "Prevent screenshots and hide InChat from the recent apps switcher.",
+                        checked = screenSecurityEnabled,
+                        enabled = true,
+                        onCheckedChange = { checked ->
+                            ScreenSecurityStore.setEnabled(context, uid, checked)
+                        }
+                    )
+                }
+            }
+
+            item {
+                PrivacySectionCard(title = "Blocked users") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable(onClick = onBlockedUsersClick)
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Blocked users",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(
+                                text = if (blockedUsers.isEmpty()) {
+                                    "No blocked users"
+                                } else {
+                                    "${blockedUsers.size} blocked ${if (blockedUsers.size == 1) "user" else "users"}"
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.Outlined.ChevronRight,
+                            contentDescription = "Open blocked users",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            if (saving) {
 
                 item {
 
@@ -513,16 +635,7 @@ fun PrivacySettingsScreen(
                             Alignment.CenterVertically
                     ) {
 
-                        CircularProgressIndicator(
-
-                            modifier =
-                                Modifier.size(
-                                    18.dp
-                                ),
-
-                            strokeWidth =
-                                2.dp
-                        )
+                        InChatLoadingIndicator(size = 18.dp)
 
                         Spacer(
                             modifier =
@@ -552,6 +665,70 @@ fun PrivacySettingsScreen(
         }
     }
 
+    if (showAppLockTimeoutDialog) {
+        InChatActionDialog(
+            title = "Automatically lock",
+            titleIcon = Icons.Outlined.Lock,
+            confirmLabel = "Cancel",
+            confirmIcon = Icons.Rounded.Close,
+            confirmDestructive = true,
+            showCancel = false,
+            onConfirm = { showAppLockTimeoutDialog = false },
+            onDismiss = { showAppLockTimeoutDialog = false },
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                AppLockTimeout.entries.forEach { option ->
+                    val selected = option == appLockTimeout
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = if (selected) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        },
+                        onClick = {
+                            AppLockStore.setTimeout(context, uid, option)
+                            showAppLockTimeoutDialog = false
+                        },
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = option.label,
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (selected) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurface
+                                },
+                            )
+                            if (selected) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Selected",
+                                    modifier = Modifier.size(18.dp),
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     errorMessage?.let { message ->
         InChatActionDialog(
             title = "Privacy",
@@ -566,39 +743,29 @@ fun PrivacySettingsScreen(
     }}
 
 @Composable
-private fun PrivacyIntro() {
-    Text(
-        text = "Choose which activity and message details other people can see.",
-        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp),
-        style = MaterialTheme.typography.bodyMedium,
-        color = MaterialTheme.colorScheme.onSurfaceVariant
-    )
-}
-
-@Composable
 private fun PrivacySectionCard(
     title: String,
     content: @Composable ColumnScope.() -> Unit
 ) {
     Column(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(9.dp)
+        verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Text(
             text = title,
-            modifier = Modifier.padding(horizontal = 4.dp),
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurface
+            modifier = Modifier.padding(horizontal = 6.dp),
+            style = MaterialTheme.typography.labelLarge,
+            fontFamily = GoogleSansFlex,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
         )
 
         Surface(
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(18.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            border = BorderStroke(
-                width = 0.8.dp,
-                color = MaterialTheme.colorScheme.outlineVariant
-            )
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp)),
+            shape = RoundedCornerShape(24.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow
         ) {
             Column(content = content)
         }
@@ -620,12 +787,6 @@ private fun PrivacyToggleRow(
             Modifier
                 .fillMaxWidth()
                 .clickable(
-                    interactionSource =
-                        null,
-
-                    indication =
-                        null,
-
                     enabled =
                         enabled,
 
@@ -698,38 +859,16 @@ private fun PrivacyToggleRow(
         )
 
         Switch(
-
-            checked =
-                checked,
-
-            onCheckedChange =
-                if (
-                    enabled
-                ) {
-                    onCheckedChange
-                } else {
-                    null
-                }
-        )
-    }
-}
-
-@Composable
-private fun PrivacyExplanation() {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(
-            width = 0.8.dp,
-            color = MaterialTheme.colorScheme.outlineVariant
-        )
-    ) {
-        Text(
-            text = "When a setting is off, InChat stops publishing that information to other users. Your privacy choice does not remove your account or messages.",
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 13.dp),
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled,
+            thumbContent = {
+                Icon(
+                    imageVector = if (checked) Icons.Rounded.Check else Icons.Rounded.Close,
+                    contentDescription = null,
+                    modifier = Modifier.size(SwitchDefaults.IconSize),
+                )
+            },
         )
     }
 }

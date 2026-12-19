@@ -1,12 +1,23 @@
 package com.example.inchat.ui.chat
 
+import android.content.Context
+import android.net.Uri
 import android.util.Log
+import com.example.inchat.data.media.EncryptedMediaCache
+import com.example.inchat.data.media.EncryptedMediaSender
+import com.example.inchat.data.media.OptimisticMediaOutbox
+import com.example.inchat.data.media.toAttachment
+import java.io.File
 import androidx.lifecycle.ViewModel
+import java.util.concurrent.ConcurrentHashMap
 import androidx.lifecycle.viewModelScope
 import com.example.inchat.InChatApplication
+import com.example.inchat.calls.CallHistoryStore
 import com.example.inchat.crypto.DecryptedOlmMessage
 import com.example.inchat.crypto.DeviceIdentityRepository
 import com.example.inchat.crypto.DeviceKeyDirectoryRepository
+import com.example.inchat.crypto.SimpleE2eeKeyManager
+import com.example.inchat.data.repository.DirectE2eeMessageService
 import com.example.inchat.crypto.EncryptedMessageDeliveryStatus
 import com.example.inchat.crypto.EncryptedMessageDeliveryStatusRepository
 import com.example.inchat.crypto.EncryptedOlmMessageRepository
@@ -15,6 +26,7 @@ import com.example.inchat.crypto.EncryptedDirectPendingMessageRepository
 import com.example.inchat.crypto.EncryptedDirectPendingMessageRetryLock
 import com.example.inchat.crypto.OlmDeliveryQueue
 import com.example.inchat.crypto.OlmDirectMessageSendCoordinatorFactory
+import com.example.inchat.crypto.OlmPermanentDeliveryFailureException
 import com.example.inchat.crypto.RoomOlmDeliveryQueueStore
 import com.example.inchat.crypto.TrustedDeviceRepository
 import com.example.inchat.crypto.toDelivery
@@ -26,26 +38,39 @@ import com.example.inchat.data.model.Message
 import com.example.inchat.data.model.Presence
 import com.example.inchat.data.model.ReplyTo
 import com.example.inchat.data.repository.ChatRepository
+import com.example.inchat.data.repository.ChatRequestRepository
+import com.example.inchat.data.repository.ChatRequestState
+import com.example.inchat.data.repository.ChatRequestStatus
+import com.example.inchat.data.repository.CloudflareAttachmentRepository
+import com.example.inchat.data.repository.ConversationPreferencesRepository
+import com.example.inchat.data.repository.FirebaseServerClock
 import com.example.inchat.data.repository.ModerationRepository
 import com.example.inchat.data.repository.PresenceRepository
 import com.example.inchat.data.repository.UserRepository
+import com.example.inchat.ui.profile.ProfilePhotoCache
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ValueEventListener
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -57,6 +82,287 @@ enum class BlockState {
 }
 
 class ChatViewModel : ViewModel() {
+
+    private data class CachedDirectTimeline(
+        val messages: List<Message>,
+        val encryptedMessageIds: Set<String>,
+        val pendingDirectMessageIds: Set<String>,
+        val encryptedDeliveryStatuses: Map<String, EncryptedMessageDeliveryStatus>,
+        val otherUserDeliveredTimestamp: Long,
+        val otherUserReadTimestamp: Long,
+    )
+
+    private data class MergedDirectTimeline(
+        val messages: List<Message>,
+        val encryptedIds: Set<String>,
+        val pendingDirectIds: Set<String>,
+    )
+
+    companion object {
+        private const val CURSOR_PREFS_NAME = "inchat_direct_cursors"
+        private val timelineCache = ConcurrentHashMap<String, CachedDirectTimeline>()
+        private val deliveredCursorCache = ConcurrentHashMap<String, Long>()
+        private val readCursorCache = ConcurrentHashMap<String, Long>()
+        private val ownReadCursorCache = ConcurrentHashMap<String, Long>()
+        private val requestStatusCache = ConcurrentHashMap<String, ChatRequestStatus>()
+
+        fun clearTimelineCacheForUser(uid: String) {
+            if (uid.isBlank()) return
+            val prefix = "$uid:"
+            timelineCache.keys.removeIf { it.startsWith(prefix) }
+            deliveredCursorCache.keys.removeIf { it.startsWith(prefix) }
+            readCursorCache.keys.removeIf { it.startsWith(prefix) }
+            ownReadCursorCache.keys.removeIf { it.startsWith(prefix) }
+            requestStatusCache.keys.removeIf { it.startsWith(prefix) }
+        }
+
+        fun invalidateTimelineCache(ownerUserId: String, chatId: String) {
+            if (ownerUserId.isBlank() || chatId.isBlank()) return
+            timelineCache.remove("$ownerUserId:$chatId")
+        }
+
+        suspend fun refreshTimelineCache(
+            currentUserId: String,
+            otherUserId: String,
+            otherUserNickname: String,
+        ) = withContext(Dispatchers.IO) {
+            if (currentUserId.isBlank() || otherUserId.isBlank() || currentUserId == otherUserId) return@withContext
+            val chatRepo = ChatRepository()
+            val chatId = chatRepo.getChatRoomId(currentUserId, otherUserId)
+            val key = "$currentUserId:$chatId"
+            val appContext = InChatApplication.instance
+            runCatching {
+                val prefs = appContext.getSharedPreferences(CURSOR_PREFS_NAME, Context.MODE_PRIVATE)
+                val delivered = deliveredCursorCache[key] ?: prefs.getLong("$key:delivered", 0L).also {
+                    deliveredCursorCache[key] = it
+                }
+                val read = readCursorCache[key] ?: prefs.getLong("$key:read", 0L).also {
+                    readCursorCache[key] = it
+                }
+                val db = LocalChatDatabase.getInstance(appContext)
+                val encryptedRepo = EncryptedOlmMessageRepository(db.encryptedOlmMessageDao())
+                val pendingRepo = EncryptedDirectPendingMessageRepository(db.encryptedDirectPendingMessageDao())
+                val statusRepo = EncryptedMessageDeliveryStatusRepository(
+                    queueDao = db.olmDeliveryQueueDao(),
+                    receiptDao = db.olmDeliveryReceiptDao(),
+                )
+                val legacyMessages = chatRepo.getLocalMessagesFlow(chatId).first()
+                val encryptedMessages = encryptedRepo.observeMessages(currentUserId, chatId).first()
+                val pendingMessages = pendingRepo.observePendingOutgoingIntents(currentUserId, chatId, otherUserId).first()
+                val statuses = statusRepo.observeConversation(currentUserId, otherUserId, chatId).first()
+                val merged = mergeDirectTimeline(
+                    currentUserId = currentUserId,
+                    otherUserNickname = otherUserNickname,
+                    legacyMessages = legacyMessages,
+                    encryptedMessages = encryptedMessages,
+                    pendingDirectMessages = pendingMessages,
+                )
+                timelineCache[key] = CachedDirectTimeline(
+                    messages = merged.messages,
+                    encryptedMessageIds = merged.encryptedIds,
+                    pendingDirectMessageIds = merged.pendingDirectIds,
+                    encryptedDeliveryStatuses = statuses,
+                    otherUserDeliveredTimestamp = delivered,
+                    otherUserReadTimestamp = read,
+                )
+            }
+        }
+
+        suspend fun prewarmConversation(
+            currentUserId: String,
+            otherUserId: String,
+            otherUserNickname: String,
+        ) = withContext(Dispatchers.IO) {
+            if (currentUserId.isBlank() || otherUserId.isBlank() || currentUserId == otherUserId) return@withContext
+            val chatRepo = ChatRepository()
+            val chatId = chatRepo.getChatRoomId(currentUserId, otherUserId)
+            val key = "$currentUserId:$chatId"
+            val appContext = InChatApplication.instance
+            runCatching {
+                DisappearingMessagesStore.getTimer(appContext, currentUserId, chatId)
+                ChatMuteStore.loadForUser(appContext, currentUserId)
+                StarredMessagesStore.loadForChat(appContext, currentUserId, chatId)
+                CallHistoryStore.loadForChat(appContext, currentUserId, otherUserId)
+                UserRepository().getUserByIdFast(otherUserId)
+                ProfilePhotoCache.prewarmCacheForIds(listOf(otherUserId, currentUserId))
+            }
+            if (timelineCache.containsKey(key)) return@withContext
+            runCatching {
+                val prefs = appContext.getSharedPreferences(CURSOR_PREFS_NAME, Context.MODE_PRIVATE)
+                val delivered = deliveredCursorCache[key] ?: prefs.getLong("$key:delivered", 0L).also {
+                    deliveredCursorCache[key] = it
+                }
+                val read = readCursorCache[key] ?: prefs.getLong("$key:read", 0L).also {
+                    readCursorCache[key] = it
+                }
+                if (!requestStatusCache.containsKey(key)) {
+                    prefs.getString("$key:requestStatus", null)?.let { raw ->
+                        runCatching { ChatRequestStatus.valueOf(raw) }.getOrNull()?.let {
+                            requestStatusCache[key] = it
+                        }
+                    }
+                }
+                val db = LocalChatDatabase.getInstance(InChatApplication.instance)
+                val encryptedRepo = EncryptedOlmMessageRepository(db.encryptedOlmMessageDao())
+                val pendingRepo = EncryptedDirectPendingMessageRepository(db.encryptedDirectPendingMessageDao())
+                val statusRepo = EncryptedMessageDeliveryStatusRepository(
+                    queueDao = db.olmDeliveryQueueDao(),
+                    receiptDao = db.olmDeliveryReceiptDao(),
+                )
+                val legacyMessages = chatRepo.getLocalMessagesFlow(chatId).first()
+                val encryptedMessages = encryptedRepo.observeMessages(currentUserId, chatId).first()
+                val pendingMessages = pendingRepo.observePendingOutgoingIntents(currentUserId, chatId, otherUserId).first()
+                val statuses = statusRepo.observeConversation(currentUserId, otherUserId, chatId).first()
+                val merged = mergeDirectTimeline(
+                    currentUserId = currentUserId,
+                    otherUserNickname = otherUserNickname,
+                    legacyMessages = legacyMessages,
+                    encryptedMessages = encryptedMessages,
+                    pendingDirectMessages = pendingMessages,
+                )
+                timelineCache.putIfAbsent(
+                    key,
+                    CachedDirectTimeline(
+                        messages = merged.messages,
+                        encryptedMessageIds = merged.encryptedIds,
+                        pendingDirectMessageIds = merged.pendingDirectIds,
+                        encryptedDeliveryStatuses = statuses,
+                        otherUserDeliveredTimestamp = delivered,
+                        otherUserReadTimestamp = read,
+                    ),
+                )
+            }
+        }
+
+        private fun mergeDirectTimeline(
+            currentUserId: String,
+            otherUserNickname: String,
+            legacyMessages: List<Message>,
+            encryptedMessages: List<DecryptedOlmMessage>,
+            pendingDirectMessages: List<com.example.inchat.crypto.PendingDirectMessageIntent>,
+        ): MergedDirectTimeline {
+            val encryptedIds = encryptedMessages.mapTo(mutableSetOf()) { it.messageId }
+            val pendingIds = pendingDirectMessages.mapTo(mutableSetOf()) { it.messageId }
+            val encryptedTimelineMessages = encryptedMessages.map { encrypted ->
+                val content = EncryptedMessageContentCodec.decode(encrypted.text)
+                val sysEvent = when (content.controlType) {
+                    "disappearing_timer" -> "disappearing_messages"
+                    "pin_message" -> "pin_message"
+                    else -> ""
+                }
+                Message(
+                    id = encrypted.messageId,
+                    senderId = encrypted.senderUserId,
+                    senderNickname = if (encrypted.senderUserId == currentUserId) "You" else otherUserNickname,
+                    text = content.text,
+                    timestamp = encrypted.sentAtMillis,
+                    replyTo = content.replyTo,
+                    attachment = content.media?.toAttachment(),
+                    systemEvent = sysEvent,
+                )
+            }
+            val pendingTimelineMessages = pendingDirectMessages
+                .filterNot { it.messageId in encryptedIds }
+                .map { pending ->
+                    val content = EncryptedMessageContentCodec.decode(pending.plaintext)
+                    Message(
+                        id = pending.messageId,
+                        senderId = currentUserId,
+                        senderNickname = "You",
+                        text = content.text,
+                        timestamp = pending.sentAtMillis,
+                        replyTo = content.replyTo,
+                        attachment = content.media?.toAttachment(),
+                    )
+                }
+            val hiddenLegacyIds = encryptedIds + pendingIds
+            val messages = (legacyMessages.filterNot { it.id in hiddenLegacyIds } +
+                encryptedTimelineMessages +
+                pendingTimelineMessages)
+                .sortedWith(compareBy<Message> { it.timestamp }.thenBy { it.id })
+            return MergedDirectTimeline(
+                messages = messages,
+                encryptedIds = encryptedIds,
+                pendingDirectIds = pendingIds,
+            )
+        }
+    }
+
+    private fun timelineCacheKey(ownerUserId: String, chatId: String): String =
+        "$ownerUserId:$chatId"
+
+    private fun cursorPrefs() =
+        InChatApplication.instance.getSharedPreferences(CURSOR_PREFS_NAME, Context.MODE_PRIVATE)
+
+    private fun readSavedDeliveredCursor(ownerUserId: String, chatId: String): Long {
+        val key = timelineCacheKey(ownerUserId, chatId)
+        return deliveredCursorCache[key] ?: cursorPrefs().getLong("$key:delivered", 0L).also {
+            deliveredCursorCache[key] = it
+        }
+    }
+
+    private fun readSavedReadCursor(ownerUserId: String, chatId: String): Long {
+        val key = timelineCacheKey(ownerUserId, chatId)
+        return readCursorCache[key] ?: cursorPrefs().getLong("$key:read", 0L).also {
+            readCursorCache[key] = it
+        }
+    }
+
+    private fun saveDeliveredCursor(ownerUserId: String, chatId: String, timestamp: Long) {
+        val key = timelineCacheKey(ownerUserId, chatId)
+        deliveredCursorCache[key] = timestamp
+        cursorPrefs().edit().putLong("$key:delivered", timestamp).apply()
+    }
+
+    private fun saveReadCursor(ownerUserId: String, chatId: String, timestamp: Long) {
+        val key = timelineCacheKey(ownerUserId, chatId)
+        readCursorCache[key] = timestamp
+        cursorPrefs().edit().putLong("$key:read", timestamp).apply()
+    }
+
+    private fun readSavedOwnReadCursor(ownerUserId: String, chatId: String): Long {
+        val key = timelineCacheKey(ownerUserId, chatId)
+        return ownReadCursorCache[key] ?: cursorPrefs().getLong("$key:ownRead", 0L).also {
+            ownReadCursorCache[key] = it
+        }
+    }
+
+    private fun saveOwnReadCursor(ownerUserId: String, chatId: String, timestamp: Long) {
+        if (timestamp <= 0L) return
+        val key = timelineCacheKey(ownerUserId, chatId)
+        ownReadCursorCache[key] = timestamp
+        cursorPrefs().edit().putLong("$key:ownRead", timestamp).apply()
+    }
+
+    private fun readSavedRequestStatus(ownerUserId: String, chatId: String): ChatRequestStatus? {
+        val key = timelineCacheKey(ownerUserId, chatId)
+        requestStatusCache[key]?.let { return it }
+        val raw = cursorPrefs().getString("$key:requestStatus", null) ?: return null
+        return runCatching { ChatRequestStatus.valueOf(raw) }.getOrNull()?.also {
+            requestStatusCache[key] = it
+        }
+    }
+
+    private fun saveRequestStatus(ownerUserId: String, chatId: String, status: ChatRequestStatus) {
+        val key = timelineCacheKey(ownerUserId, chatId)
+        requestStatusCache[key] = status
+        cursorPrefs().edit().putString("$key:requestStatus", status.name).apply()
+    }
+
+    private fun updateTimelineCache(
+        ownerUserId: String,
+        chatId: String,
+    ) {
+        if (ownerUserId.isBlank() || chatId.isBlank()) return
+        timelineCache[timelineCacheKey(ownerUserId, chatId)] = CachedDirectTimeline(
+            messages = _messages.value,
+            encryptedMessageIds = _encryptedMessageIds.value,
+            pendingDirectMessageIds = _pendingDirectMessageIds.value,
+            encryptedDeliveryStatuses = _encryptedDeliveryStatuses.value,
+            otherUserDeliveredTimestamp = _otherUserDeliveredTimestamp.value,
+            otherUserReadTimestamp = _otherUserReadTimestamp.value,
+        )
+    }
 
     private val chatRepository =
         ChatRepository()
@@ -86,20 +392,42 @@ class ChatViewModel : ViewModel() {
     private val moderationRepository =
         ModerationRepository()
 
+    private val chatRequestRepository =
+        ChatRequestRepository()
+
+    private val conversationPreferencesRepository =
+        ConversationPreferencesRepository()
+
     private val userRepository =
         UserRepository()
 
     private val database =
         FirebaseDatabase.getInstance()
 
+    var currentChatId: String = ""
+        private set
+
+    private var currentOtherUserId: String = ""
+
     private val _messages =
         MutableStateFlow<List<Message>>(
             emptyList()
         )
 
-    val messages:
-            StateFlow<List<Message>> =
-        _messages.asStateFlow()
+    private val _pendingDeleteForMeIds = MutableStateFlow<Set<String>>(emptySet())
+    private val deleteCommitScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _mergedMessages = MutableStateFlow<List<Message>>(emptyList())
+    val messages: StateFlow<List<Message>> = _mergedMessages.asStateFlow()
+
+    private fun computeMergedMessages(
+        chatId: String = currentChatId,
+        timeline: List<Message> = _messages.value,
+        hiddenIds: Set<String> = _pendingDeleteForMeIds.value,
+    ): List<Message> {
+        val merged = OptimisticMediaOutbox.mergeWith(chatId, timeline)
+        return if (hiddenIds.isEmpty()) merged else merged.filterNot { it.id in hiddenIds }
+    }
 
     // IDs currently sourced from the authenticated encrypted Room timeline.
     // Feature handlers use this to avoid sending those IDs to plaintext RTDB APIs.
@@ -124,6 +452,16 @@ class ChatViewModel : ViewModel() {
     val messagesLoaded:
             StateFlow<Boolean> =
         _messagesLoaded.asStateFlow()
+
+    // Snapshot of the user's read cursor when this conversation becomes visible.
+    // The shared message list uses it only to draw a temporary NEW divider.
+    private val _newMessagesAfterTimestamp = MutableStateFlow<Long?>(null)
+    val newMessagesAfterTimestamp: StateFlow<Long?> =
+        _newMessagesAfterTimestamp.asStateFlow()
+
+    private var readCursorRefreshJob: Job? = null
+    private var isReadCursorCapturePending = false
+    private var readMarkIssuedForCursorCapture = false
 
     private val _hasOlderMessages = MutableStateFlow(false)
     val hasOlderMessages: StateFlow<Boolean> = _hasOlderMessages.asStateFlow()
@@ -207,6 +545,15 @@ class ChatViewModel : ViewModel() {
             StateFlow<BlockState> =
         _blockState.asStateFlow()
 
+    private val _requestState =
+        MutableStateFlow(
+            ChatRequestState()
+        )
+
+    val requestState:
+            StateFlow<ChatRequestState> =
+        _requestState.asStateFlow()
+
     /*
      * =========================================================
      * CONNECTION STATE
@@ -225,6 +572,7 @@ class ChatViewModel : ViewModel() {
 
     private val _legacyPendingMessageIds = MutableStateFlow<Set<String>>(emptySet())
     private val _pendingDirectMessageIds = MutableStateFlow<Set<String>>(emptySet())
+    private val _failedDirectMessageIds = MutableStateFlow<Set<String>>(emptySet())
     private val _pendingMessageIds = MutableStateFlow<Set<String>>(emptySet())
 
     val pendingMessageIds: StateFlow<Set<String>> = _pendingMessageIds.asStateFlow()
@@ -300,8 +648,8 @@ class ChatViewModel : ViewModel() {
     private var blockListenerJob:
             Job? = null
 
-    var currentChatId: String = ""
-        private set
+    private var requestStateJob:
+            Job? = null
 
     private var initializedChatId =
         ""
@@ -324,6 +672,13 @@ class ChatViewModel : ViewModel() {
 
     init {
         startConnectionListener()
+        viewModelScope.launch {
+            combine(_messages, OptimisticMediaOutbox.entries, _pendingDeleteForMeIds) { timeline, _, hiddenIds ->
+                computeMergedMessages(currentChatId, timeline, hiddenIds)
+            }.collect { merged ->
+                _mergedMessages.value = merged
+            }
+        }
     }
 
     /*
@@ -478,13 +833,35 @@ class ChatViewModel : ViewModel() {
         typingPreferenceJob?.cancel()
         typingResetJob?.cancel()
         blockListenerJob?.cancel()
+        requestStateJob?.cancel()
+        val savedRequestStatus = readSavedRequestStatus(currentUserId, chatId)
+        val cachedTimeline = timelineCache[timelineCacheKey(currentUserId, chatId)]
+        val cachedLegacy = if (cachedTimeline == null) chatRepository.getCachedMessages(chatId) else null
+        val initialRequestStatus = savedRequestStatus
+            ?: if (
+                (cachedTimeline != null && cachedTimeline.messages.isNotEmpty()) ||
+                (cachedLegacy != null && cachedLegacy.isNotEmpty())
+            ) {
+                ChatRequestStatus.ACCEPTED
+            } else {
+                ChatRequestStatus.NONE
+            }
+        _requestState.value = ChatRequestState(status = initialRequestStatus)
 
         currentChatId = chatId
+        currentOtherUserId = otherUserId
+        readCursorRefreshJob?.cancel()
+        readCursorRefreshJob = null
+        _newMessagesAfterTimestamp.value = readSavedOwnReadCursor(currentUserId, chatId).takeIf { it > 0L }
+        isReadCursorCapturePending = true
+        readMarkIssuedForCursorCapture = false
         _encryptedMessageIds.value = emptySet()
         _encryptedDeliveryStatuses.value = emptyMap()
         _legacyPendingMessageIds.value = emptySet()
         _pendingDirectMessageIds.value = emptySet()
+        _failedDirectMessageIds.value = emptySet()
         _pendingMessageIds.value = emptySet()
+        _pendingDeleteForMeIds.value = emptySet()
 
         // Restore the per-chat pending indicators from the legacy and encrypted local outboxes.
         pendingMessagesJob = viewModelScope.launch {
@@ -513,22 +890,92 @@ class ChatViewModel : ViewModel() {
         lastMarkedReadTimestamp = 0L
         lastMarkedDeliveredTimestamp = 0L
 
-        // Populate from the last in-memory snapshot before waiting for
-        // chat initialization or the next Firebase listener callback.
-        val cachedMessages = chatRepository.getCachedMessages(chatId)
-        _messages.value = cachedMessages ?: emptyList()
-        _messagesLoaded.value = cachedMessages != null
+        // Populate synchronously from the in-memory decrypted timeline cache (or
+        // legacy cache) and saved read/delivery cursors so messages and green/grey
+        // check marks render on frame 0 without waiting for Room or RTDB.
+        if (cachedTimeline != null) {
+            _messages.value = cachedTimeline.messages
+            _encryptedMessageIds.value = cachedTimeline.encryptedMessageIds
+            _pendingDirectMessageIds.value = cachedTimeline.pendingDirectMessageIds
+            _pendingMessageIds.value = _legacyPendingMessageIds.value + cachedTimeline.pendingDirectMessageIds
+            _encryptedDeliveryStatuses.value = cachedTimeline.encryptedDeliveryStatuses
+            _otherUserDeliveredTimestamp.value = cachedTimeline.otherUserDeliveredTimestamp
+            _otherUserReadTimestamp.value = cachedTimeline.otherUserReadTimestamp
+            _messagesLoaded.value = true
+            _readyChatId.value = chatId
+            _chatReady.value = true
+        } else {
+            _messages.value = cachedLegacy ?: emptyList()
+            _messagesLoaded.value = !cachedLegacy.isNullOrEmpty()
+            _otherUserDeliveredTimestamp.value = readSavedDeliveredCursor(currentUserId, chatId)
+            _otherUserReadTimestamp.value = readSavedReadCursor(currentUserId, chatId)
+            if ((cachedLegacy != null && cachedLegacy.isNotEmpty()) || savedRequestStatus != null) {
+                _readyChatId.value = chatId
+                _chatReady.value = true
+            }
+        }
         _hasOlderMessages.value = false
+        _mergedMessages.value = computeMergedMessages(chatId = chatId, timeline = _messages.value)
 
-        // Read Room immediately, independently of the Firebase chat verification.
+        // Pre-warm our published public key and refresh the peer's public key
+        // in the background so reinstalls/key rotations are picked up automatically.
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching {
+                SimpleE2eeKeyManager.ensureMyPublicKeyPublished(currentUserId)
+                SimpleE2eeKeyManager.getPeerPublicKeyBase64(otherUserId, forceRefresh = true)
+            }
+        }
+
+        // Read Room immediately (legacy + encrypted + pending), independently of
+        // the Firebase ensureChat() network check, so opening a chat has 0 network wait.
         localMessagesJob = viewModelScope.launch {
             try {
-                chatRepository.getLocalMessagesFlow(chatId).collect { localMessages ->
+                combine(
+                    chatRepository.getLocalMessagesFlow(chatId),
+                    encryptedOlmMessageRepository.observeMessages(
+                        ownerUserId = currentUserId,
+                        conversationId = chatId,
+                    ),
+                    encryptedDirectPendingMessageRepository.observePendingOutgoingIntents(
+                        ownerUserId = currentUserId,
+                        conversationId = chatId,
+                        peerUserId = otherUserId,
+                    ),
+                ) { legacyMessages, encryptedMessages, pendingDirectMessages ->
+                    mergeDirectTimeline(
+                        currentUserId = currentUserId,
+                        otherUserNickname = otherUserNickname,
+                        legacyMessages = legacyMessages,
+                        encryptedMessages = encryptedMessages,
+                        pendingDirectMessages = pendingDirectMessages,
+                    )
+                }.distinctUntilChanged().flowOn(Dispatchers.IO).collect { merged ->
                     if (currentChatId == chatId) {
+                        _encryptedMessageIds.value = merged.encryptedIds
+                        _pendingDirectMessageIds.value = merged.pendingDirectIds
+                        _pendingMessageIds.value = _legacyPendingMessageIds.value + merged.pendingDirectIds
+                        val localMessages = merged.messages
                         _messages.value = localMessages
                         _messagesLoaded.value = true
                         if (!hasRequestedOlderMessages) {
                             _hasOlderMessages.value = false
+                        }
+                        updateTimelineCache(currentUserId, chatId)
+                        if (
+                            isChatVisible &&
+                            !isReadCursorCapturePending &&
+                            _chatReady.value &&
+                            _readyChatId.value == chatId
+                        ) {
+                            val newestIncoming = localMessages
+                                .asSequence()
+                                .filter { it.senderId != currentUserId && it.timestamp > 0L }
+                                .maxOfOrNull { it.timestamp }
+                                ?: 0L
+                            if (newestIncoming > lastMarkedReadTimestamp) {
+                                lastMarkedReadTimestamp = newestIncoming
+                                markConversationRead(currentUserId)
+                            }
                         }
                     }
                 }
@@ -539,8 +986,58 @@ class ChatViewModel : ViewModel() {
             }
         }
 
-        _otherUserDeliveredTimestamp.value = 0L
-        _otherUserReadTimestamp.value = 0L
+        // Start Room delivery-status observation immediately alongside messages so
+        // check marks render in the same frame instead of popping in after ensureChat().
+        encryptedDeliveryStatusJob = viewModelScope.launch {
+            try {
+                combine(
+                    encryptedMessageDeliveryStatusRepository.observeConversation(
+                        ownerUserId = currentUserId,
+                        recipientUserId = otherUserId,
+                        conversationId = chatId,
+                    ),
+                    _failedDirectMessageIds,
+                ) { statuses, failedIds ->
+                    if (failedIds.isEmpty()) {
+                        statuses
+                    } else {
+                        statuses.toMutableMap().apply {
+                            failedIds.forEach { failedId ->
+                                val current = this[failedId]
+                                if (
+                                    current == null ||
+                                    current == EncryptedMessageDeliveryStatus.NOT_TRACKED ||
+                                    current == EncryptedMessageDeliveryStatus.WAITING ||
+                                    current == EncryptedMessageDeliveryStatus.SENDING
+                                ) {
+                                    this[failedId] = EncryptedMessageDeliveryStatus.FAILED
+                                }
+                            }
+                        }
+                    }
+                }.collect { statuses ->
+                    if (
+                        currentChatId == chatId &&
+                        FirebaseAuth.getInstance().currentUser?.uid == currentUserId
+                    ) {
+                        _encryptedDeliveryStatuses.value = statuses
+                        updateTimelineCache(currentUserId, chatId)
+                    }
+                }
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (currentChatId == chatId) {
+                    _encryptedDeliveryStatuses.value = emptyMap()
+                }
+                Log.e(
+                    "ChatViewModel",
+                    "Encrypted direct-message delivery state could not be observed",
+                    error,
+                )
+            }
+        }
+
         _readReceiptsEnabled.value = true
         _otherUserTyping.value = false
         _typingIndicatorEnabled.value = true
@@ -548,6 +1045,13 @@ class ChatViewModel : ViewModel() {
         _blockState.value = BlockState.NONE
         _replyingTo.value = null
         _editingMessage.value = null
+
+        // Start independent user-level listeners immediately without waiting
+        // for ensureChat()'s network round-trip.
+        startReadReceiptPreferenceListener(currentUserId = currentUserId)
+        startPresenceListener(otherUserId = otherUserId)
+        startTypingPreferenceListener(currentUserId = currentUserId)
+        startBlockListener(currentUserId = currentUserId, otherUserId = otherUserId)
 
         /*
          * Create/confirm the direct-chat record BEFORE starting
@@ -583,12 +1087,17 @@ class ChatViewModel : ViewModel() {
                         return@launch
                     }
 
+                    // Capture the prior cursor asynchronously. Message delivery and
+                    // chat readiness must not wait for this UI-only lookup.
+                    // The read-mark paths stay gated until the snapshot completes.
+
                     // The Firebase chat node now exists, so participant-only
                     // message, receipt, typing and theme reads are authorized.
                     initializedChatId = chatId
                     initializedChatOwnerUserId = currentUserId
                     initializingChatId = ""
                     initializingChatOwnerUserId = ""
+                    captureConversationReadCursor(currentUserId, chatId)
 
                     // Preference listeners below deliver these settings asynchronously.
                     // They must not delay the chat becoming send-ready.
@@ -611,24 +1120,13 @@ class ChatViewModel : ViewModel() {
                         otherUserId = otherUserId
                     )
 
-                    startReadReceiptPreferenceListener(
-                        currentUserId = currentUserId
-                    )
-
-                    startPresenceListener(
-                        otherUserId = otherUserId
-                    )
-
                     startTypingListener(
                         chatId = chatId,
                         otherUserId = otherUserId
                     )
 
-                    startTypingPreferenceListener(
-                        currentUserId = currentUserId
-                    )
-
-                    startBlockListener(
+                    startRequestStateListener(
+                        chatId = chatId,
                         currentUserId = currentUserId,
                         otherUserId = otherUserId
                     )
@@ -636,8 +1134,12 @@ class ChatViewModel : ViewModel() {
                     _readyChatId.value = chatId
                     _chatReady.value = true
 
-                    if (isChatVisible) {
-                        markConversationRead(currentUserId)
+                    if (
+                        isChatVisible &&
+                        !isReadCursorCapturePending &&
+                        !readMarkIssuedForCursorCapture
+                    ) {
+                        markVisibleConversationRead(currentUserId)
                     }
 
                     Log.d(
@@ -682,6 +1184,7 @@ class ChatViewModel : ViewModel() {
                         if (_readyChatId.value == chatId) {
                             _readyChatId.value = ""
                         }
+                        isReadCursorCapturePending = false
                         _chatReady.value = false
                         _chatInitializationError.value =
                             e.localizedMessage ?: "Could not initialize this conversation."
@@ -825,45 +1328,23 @@ class ChatViewModel : ViewModel() {
             }
         }
 
-        encryptedDeliveryStatusJob?.cancel()
-        _encryptedDeliveryStatuses.value = emptyMap()
-        encryptedDeliveryStatusJob = viewModelScope.launch {
-            try {
-                encryptedMessageDeliveryStatusRepository
-                    .observeConversation(
-                        ownerUserId = currentUserId,
-                        recipientUserId = otherUserId,
-                        conversationId = chatId,
-                    )
-                    .collect { statuses ->
-                        if (
-                            currentChatId == chatId &&
-                            FirebaseAuth.getInstance().currentUser?.uid == currentUserId
-                        ) {
-                            _encryptedDeliveryStatuses.value = statuses
-                        }
-                    }
-            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                throw cancelled
-            } catch (error: Exception) {
-                if (currentChatId == chatId) {
-                    _encryptedDeliveryStatuses.value = emptyMap()
-                }
-                Log.e(
-                    "ChatViewModel",
-                    "Encrypted direct-message delivery state could not be observed",
-                    error,
-                )
-            }
-        }
-
         localMessagesJob?.cancel()
         localMessagesJob = null
         listenerJob?.cancel()
-        _encryptedMessageIds.value = emptySet()
 
         listenerJob =
             viewModelScope.launch {
+                // Sync encrypted RTDB messages directly into Room in real time (~150 ms).
+                launch {
+                    DirectE2eeMessageService
+                        .observeAndSyncDirectMessages(
+                            chatId = chatId,
+                            currentUserId = currentUserId,
+                            peerUserId = otherUserId,
+                            otherUserNickname = otherUserNickname,
+                        )
+                        .collect()
+                }
 
                 try {
 
@@ -879,44 +1360,14 @@ class ChatViewModel : ViewModel() {
                             peerUserId = otherUserId,
                         ),
                     ) { legacyMessages, encryptedMessages, pendingDirectMessages ->
-                        val encryptedIds = encryptedMessages.mapTo(mutableSetOf()) {
-                            it.messageId
-                        }
-                        val pendingIds = pendingDirectMessages.mapTo(mutableSetOf()) {
-                            it.messageId
-                        }
-                        _encryptedMessageIds.value = encryptedIds
-                        _pendingDirectMessageIds.value = pendingIds
-                        _pendingMessageIds.value = _legacyPendingMessageIds.value + pendingIds
-
-                        val encryptedTimelineMessages = encryptedMessages.map { encrypted ->
-                            encrypted.toTimelineMessage(
-                                currentUserId = currentUserId,
-                                otherUserNickname = otherUserNickname
-                            )
-                        }
-                        // A committed sender copy takes precedence over the pending
-                        // echo during the small transaction window between outbox
-                        // commit and pending-intent deletion.
-                        val pendingTimelineMessages = pendingDirectMessages
-                            .filterNot { it.messageId in encryptedIds }
-                            .map { pending ->
-                                Message(
-                                    id = pending.messageId,
-                                    senderId = currentUserId,
-                                    senderNickname = "You",
-                                    text = EncryptedMessageContentCodec.decode(pending.plaintext).text,
-                                    timestamp = pending.sentAtMillis,
-                                    replyTo = EncryptedMessageContentCodec.decode(pending.plaintext).replyTo,
-                                )
-                            }
-                        val hiddenLegacyIds = encryptedIds + pendingIds
-                        // Never let a stale plaintext cache row replace an
-                        // authenticated encrypted message or a local encrypted intent.
-                        (legacyMessages.filterNot { it.id in hiddenLegacyIds } +
-                            encryptedTimelineMessages +
-                            pendingTimelineMessages)
-                            .sortedWith(compareBy<Message> { it.timestamp }.thenBy { it.id })
+                        mergeDirectTimelineMessages(
+                            chatId = chatId,
+                            currentUserId = currentUserId,
+                            otherUserNickname = otherUserNickname,
+                            legacyMessages = legacyMessages,
+                            encryptedMessages = encryptedMessages,
+                            pendingDirectMessages = pendingDirectMessages,
+                        )
                     }
                         .distinctUntilChanged()
                         .collect { messageList ->
@@ -929,6 +1380,7 @@ class ChatViewModel : ViewModel() {
                             if (!hasRequestedOlderMessages) {
                                 _hasOlderMessages.value = false
                             }
+                            updateTimelineCache(currentUserId, chatId)
 
                             // One pass finds the newest incoming message for both
                             // delivery and read cursors. The old code scanned the
@@ -955,8 +1407,19 @@ class ChatViewModel : ViewModel() {
                                 isChatVisible &&
                                 newestOtherMessage > lastMarkedReadTimestamp
                             ) {
-                                lastMarkedReadTimestamp = newestOtherMessage
-                                markConversationRead(currentUserId)
+                                if (!isReadCursorCapturePending) {
+                                    lastMarkedReadTimestamp = newestOtherMessage
+                                    readMarkIssuedForCursorCapture = true
+                                    markConversationRead(currentUserId)
+                                } else if (_readReceiptsEnabled.value) {
+                                    viewModelScope.launch {
+                                        chatRepository.markReadReceiptImmediately(
+                                            currentUserId = currentUserId,
+                                            chatId = chatId,
+                                            sendReadReceipt = true,
+                                        )
+                                    }
+                                }
                             }
 
                             val currentEditingId =
@@ -1017,6 +1480,13 @@ class ChatViewModel : ViewModel() {
                         .getOtherUserDeliveredTimestampFlow(chatId, otherUserId)
                         .collect { timestamp ->
                             _otherUserDeliveredTimestamp.value = timestamp
+                            val ownerId = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+                            if (ownerId.isNotBlank()) {
+                                saveDeliveredCursor(ownerId, chatId, timestamp)
+                                if (currentChatId == chatId) {
+                                    updateTimelineCache(ownerId, chatId)
+                                }
+                            }
                         }
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
@@ -1068,13 +1538,26 @@ class ChatViewModel : ViewModel() {
                     blockState
                 ) { visible, block -> visible && block == BlockState.NONE }
                     .collectLatest { canObserve ->
+                        val ownerId = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
                         if (!canObserve) {
                             _otherUserReadTimestamp.value = 0L
+                            if (ownerId.isNotBlank()) {
+                                saveReadCursor(ownerId, chatId, 0L)
+                                if (currentChatId == chatId) {
+                                    updateTimelineCache(ownerId, chatId)
+                                }
+                            }
                         } else {
                             chatRepository
                                 .getOtherUserReadTimestampFlow(chatId, otherUserId)
                                 .collect { timestamp ->
                                     _otherUserReadTimestamp.value = timestamp
+                                    if (ownerId.isNotBlank()) {
+                                        saveReadCursor(ownerId, chatId, timestamp)
+                                        if (currentChatId == chatId) {
+                                            updateTimelineCache(ownerId, chatId)
+                                        }
+                                    }
                                 }
                         }
                     }
@@ -1121,9 +1604,11 @@ class ChatViewModel : ViewModel() {
                                 }
                             } else if (
                                 isChatVisible &&
+                                !isReadCursorCapturePending &&
                                 _chatReady.value &&
                                 _readyChatId.value == currentChatId
                             ) {
+                                readMarkIssuedForCursorCapture = true
                                 markConversationRead(currentUserId)
                             }
                         }
@@ -1547,7 +2032,7 @@ class ChatViewModel : ViewModel() {
             message.id.isBlank() ||
             message.senderId.isBlank() ||
             message.senderNickname.isBlank() ||
-            message.text.isBlank()
+            (message.text.isBlank() && message.attachment == null)
         ) {
 
             return
@@ -1798,112 +2283,73 @@ class ChatViewModel : ViewModel() {
         ((Boolean, String?) -> Unit)? = null
     ) {
 
+        val chatId = currentChatId
+        val otherUserId = currentOtherUserId
         if (
-            currentChatId.isBlank() ||
+            chatId.isBlank() ||
+            otherUserId.isBlank() ||
             messageId.isBlank() ||
             currentUserId.isBlank() ||
             reaction.isBlank()
         ) {
-
-            onResult?.invoke(
-                false,
-                "Invalid reaction data"
-            )
-
+            onResult?.invoke(false, "Invalid reaction data")
             return
         }
 
-        if (messageId in _encryptedMessageIds.value) {
-            onResult?.invoke(false, "Reactions on encrypted messages are not supported yet.")
+        if (_blockState.value != BlockState.NONE) {
+            onResult?.invoke(false, "You cannot react while blocked.")
             return
         }
 
         if (
-            _blockState.value !=
-            BlockState.NONE
+            _requestState.value.status == ChatRequestStatus.PENDING_INCOMING ||
+            _requestState.value.status == ChatRequestStatus.DECLINED
         ) {
+            onResult?.invoke(false, "Accept the message request to react.")
+            return
+        }
 
-            onResult?.invoke(
-                false,
-                "You cannot react while blocked."
-            )
-
+        val targetMessage = _messages.value.firstOrNull { it.id == messageId }
+        if (
+            targetMessage == null ||
+            targetMessage.systemEvent.isNotBlank() ||
+            messageId in _pendingDirectMessageIds.value ||
+            messageId in _legacyPendingMessageIds.value ||
+            targetMessage.attachment?.viewOnce == true ||
+            targetMessage.text == "Unable to decrypt message"
+        ) {
+            onResult?.invoke(false, "You cannot react to this message.")
             return
         }
 
         viewModelScope.launch {
-
             try {
-
-                val result =
-                    chatRepository
-                        .toggleReaction(
-                            chatId =
-                                currentChatId,
-
-                            messageId =
-                                messageId,
-
-                            userId =
-                                currentUserId,
-
-                            reaction =
-                                reaction
-                        )
+                val result = DirectE2eeMessageService.toggleDirectReaction(
+                    chatId = chatId,
+                    messageId = messageId,
+                    reaction = reaction,
+                    currentUserId = currentUserId,
+                    peerUserId = otherUserId,
+                )
 
                 result
                     .onSuccess { isActive ->
-
-                        Log.d(
-                            "ChatViewModel",
-                            if (
-                                isActive
-                            ) {
-                                "Reaction added: $reaction"
-                            } else {
-                                "Reaction removed"
-                            }
-                        )
-
-                        onResult?.invoke(
-                            isActive,
-                            null
-                        )
+                        onResult?.invoke(isActive, null)
                     }
                     .onFailure { error ->
-
-                        Log.e(
-                            "ChatViewModel",
-                            "Reaction update failed",
-                            error
-                        )
-
+                        Log.e("ChatViewModel", "Encrypted reaction update failed", error)
                         onResult?.invoke(
                             false,
-                            error.message
-                                ?: "Could not update reaction"
+                            error.message ?: "Could not update reaction"
                         )
                     }
-
-            } catch (
-                e:
-                kotlinx.coroutines.CancellationException
-            ) {
-
+            } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
-
             } catch (e: Exception) {
-
-                Log.e(
-                    "ChatViewModel",
-                    "Unexpected reaction error",
-                    e
-                )
-
+                Log.e("ChatViewModel", "Unexpected reaction error", e)
                 onResult?.invoke(
                     false,
-                    e.message
-                        ?: "Could not update reaction"
+                    e.message ?: "Could not update reaction"
                 )
             }
         }
@@ -1996,7 +2442,7 @@ class ChatViewModel : ViewModel() {
             viewModelScope.launch {
 
                 delay(
-                    1500
+                    3000
                 )
 
                 if (
@@ -2263,6 +2709,7 @@ class ChatViewModel : ViewModel() {
         senderNickname: String,
         otherUserId: String,
         otherUserNickname: String,
+        replyOverride: Message? = null,
         onQueued: () -> Unit,
         onResult: (success: Boolean, error: String?) -> Unit
     ) {
@@ -2292,7 +2739,12 @@ class ChatViewModel : ViewModel() {
             return
         }
 
-        if (_editingMessage.value != null) {
+        if (_requestState.value.status == ChatRequestStatus.DECLINED) {
+            onResult(false, "This message request was declined.")
+            return
+        }
+
+        if (replyOverride == null && _editingMessage.value != null) {
             Log.d("ChatViewModel", "Normal send ignored while editing a message")
             onResult(false, "Finish editing the current message first.")
             return
@@ -2310,291 +2762,198 @@ class ChatViewModel : ViewModel() {
             return
         }
 
-        val sentAtMillis = System.currentTimeMillis()
-        val replyTarget = _replyingTo.value?.let { message ->
+        val sentAtMillis = FirebaseServerClock.now()
+        val replyTarget = (replyOverride ?: _replyingTo.value)?.let { message ->
             com.example.inchat.data.model.ReplyTo(
                 messageId = message.id,
                 senderId = message.senderId,
-                senderNickname = message.senderNickname,
-                text = message.text,
+                senderNickname = if (message.senderId == currentUserId || message.senderNickname == "You") {
+                    senderNickname
+                } else {
+                    message.senderNickname.ifBlank { otherUserNickname }
+                },
+                text = message.replyQuoteText(),
             )
         }
-        val encryptedContent = EncryptedMessageContentCodec.encode(
-            text = cleanText,
-            replyTo = replyTarget,
-            currentUserId = currentUserId,
-            currentUserNickname = senderNickname,
-        )
 
         viewModelScope.launch {
-            var locallySaved = false
-            try {
-                // Persist only AES-GCM ciphertext before touching Firebase. This
-                // makes sending local-first: slow key lookup, prekey claims, or
-                // temporary network failures cannot hold the composer hostage.
-                withContext(Dispatchers.IO) {
-                    encryptedDirectPendingMessageRepository.savePendingOutgoingIntent(
-                        ownerUserId = currentUserId,
-                        conversationId = chatId,
-                        peerUserId = otherUserId,
-                        messageId = messageId,
-                        sentAtMillis = sentAtMillis,
-                        plaintext = encryptedContent,
-                    )
-                }
-                locallySaved = true
-
-                if (currentChatId == chatId) {
-                    _pendingDirectMessageIds.value = _pendingDirectMessageIds.value + messageId
-                    _pendingMessageIds.value = _legacyPendingMessageIds.value + _pendingDirectMessageIds.value
-                }
-
-                // The local encrypted outbox is the send-acceptance boundary.
-                // Release the composer before any optional device provisioning.
-                onQueued()
-                _replyingTo.value = null
-                onResult(true, null)
-
-                // Start encrypted delivery in this foreground process instead of
-                // waiting for Android to schedule WorkManager. The Room pending intent
-                // remains the crash-recovery boundary until its full Olm fan-out commits.
-                val appContext = InChatApplication.instance
-                var resolvedSenderDeviceId: String? = null
-                var recoveryWorkScheduled = false
-                var foregroundCommitDeferred = false
-                try {
-                    resolvedSenderDeviceId = withContext(Dispatchers.IO) {
-                        val identity = DeviceIdentityRepository(appContext)
-                        identity.existingDeviceIdForDelivery() ?: try {
-                            DeviceKeyDirectoryRepository().ensureMyDevicePublished(identity).deviceId
-                        } catch (provisioningError: Exception) {
-                            // The Keystore identity may exist even when publication
-                            // failed. Keep its stable scope for background recovery.
-                            identity.existingDeviceIdForDelivery() ?: throw provisioningError
-                        }
-                    }
-                    val activeSenderDeviceId = requireNotNull(resolvedSenderDeviceId)
-
-                    // The same mutex protects the WorkManager pending-intent recovery
-                    // path. Only one producer may create the immutable ciphertext
-                    // fan-out for this local intent at a time.
-                    withContext(Dispatchers.IO) {
-                        EncryptedDirectPendingMessageRetryLock.mutex.withLock {
-                            val stillPending = encryptedDirectPendingMessageRepository.isPendingOutgoingIntent(
-                                ownerUserId = currentUserId,
-                                conversationId = chatId,
-                                messageId = messageId,
-                            )
-                            if (stillPending) {
-                                // Persist crash recovery while holding the same
-                                // mutex used by the worker. The worker cannot race
-                                // ahead and drain older pending intents first.
-                                runCatching {
-                                    EncryptedOlmDeliveryWorker.scheduleRecoveryAfterTrustChange(
-                                        context = appContext,
-                                        ownerUserId = currentUserId,
-                                        senderDeviceId = activeSenderDeviceId,
-                                    )
-                                }.onSuccess {
-                                    recoveryWorkScheduled = true
-                                }.onFailure { schedulingError ->
-                                    Log.w(
-                                        "ChatViewModel",
-                                        "Could not queue encrypted recovery before message preparation: $messageId",
-                                        schedulingError,
-                                    )
-                                }
-
-                                if (!encryptedDirectPendingMessageRepository.isOldestPendingOutgoingIntent(
-                                        ownerUserId = currentUserId,
-                                        conversationId = chatId,
-                                        messageId = messageId,
-                                    )
-                                ) {
-                                    // Keep this message encrypted and local. The worker
-                                    // drains the older account-scoped intent first.
-                                    foregroundCommitDeferred = true
-                                    Log.i(
-                                        "ChatViewModel",
-                                        "Deferring foreground Olm commit behind an older pending message: $messageId",
-                                    )
-                                } else {
-                                    OlmDirectMessageSendCoordinatorFactory(
-                                        context = appContext,
-                                        database = localChatDatabase,
-                                        auth = FirebaseAuth.getInstance(),
-                                    ).create(scheduleCommittedDelivery = false).sendTextMessage(
-                                        senderUserId = currentUserId,
-                                        recipientUserId = otherUserId,
-                                        conversationId = chatId,
-                                        messageId = messageId,
-                                        sentAtMillis = sentAtMillis,
-                                        text = encryptedContent,
-                                    )
-
-                                    check(FirebaseAuth.getInstance().currentUser?.uid == currentUserId) {
-                                        "Authenticated account changed during foreground encrypted send"
-                                    }
-                                    check(
-                                        DeviceIdentityRepository(appContext).existingDeviceIdForDelivery() ==
-                                            activeSenderDeviceId
-                                    ) {
-                                        "The active encrypted sender device changed during foreground send"
-                                    }
-                                    check(
-                                        encryptedDirectPendingMessageRepository.deletePendingOutgoingIntent(
-                                            ownerUserId = currentUserId,
-                                            conversationId = chatId,
-                                            messageId = messageId,
-                                        ) == 1
-                                    ) {
-                                        "The encrypted pending message could not be retired after its outbox commit"
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if (foregroundCommitDeferred) {
-                        Log.i(
-                            "ChatViewModel",
-                            "Foreground delivery is waiting for ordered pending-message recovery: $messageId",
-                        )
-                    } else {
-                        // Use the same durable sender runner and Room lease mechanism,
-                        // but claim only this message. The normal worker remains the sole
-                        // ACK reconciler and handles all unrelated/group outbox rows.
-                        val dispatchResult = withContext(Dispatchers.IO) {
-                            EncryptedOlmForegroundDeliveryDispatcher.dispatch(
-                                context = appContext,
-                                ownerUserId = currentUserId,
-                                senderDeviceId = activeSenderDeviceId,
-                                messageId = messageId,
-                            )
-                        }
-                        Log.i(
-                            "ChatViewModel",
-                            "Foreground encrypted delivery completed: message=$messageId, " +
-                                "uploaded=${dispatchResult.uploaded}, retryRequired=${dispatchResult.retryRequired}",
-                        )
-                    }
-
-                    // Retry scheduling after the foreground pass if the initial
-                    // durable recovery trigger could not be persisted.
-                    if (!recoveryWorkScheduled) {
-                        runCatching {
-                            EncryptedOlmDeliveryWorker.scheduleRecoveryAfterTrustChange(
-                                context = appContext,
-                                ownerUserId = currentUserId,
-                                senderDeviceId = activeSenderDeviceId,
-                            )
-                        }.onSuccess {
-                            recoveryWorkScheduled = true
-                        }.onFailure { schedulingError ->
-                            Log.w(
-                                "ChatViewModel",
-                                "Encrypted recovery scheduling still needs startup/network recovery: $messageId",
-                                schedulingError,
-                            )
-                        }
-                    }
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    // A pending intent or committed Room ciphertext survives this
-                    // cancellation. Restore the sender recovery trigger before exit.
-                    if (!recoveryWorkScheduled) {
-                        resolvedSenderDeviceId?.let { deviceId ->
-                            runCatching {
-                                EncryptedOlmDeliveryWorker.scheduleRecoveryAfterTrustChange(
-                                    appContext,
-                                    currentUserId,
-                                    deviceId,
-                                )
-                            }.onSuccess {
-                                recoveryWorkScheduled = true
-                            }
-                        }
-                    }
-                    throw cancelled
-                } catch (dispatchError: Exception) {
-                    // Never fall back to plaintext. Whether the intent is still
-                    // pending or its ciphertext fan-out committed, the background
-                    // worker can resume from the durable Room state.
-                    if (!recoveryWorkScheduled) {
-                        resolvedSenderDeviceId?.let { deviceId ->
-                            runCatching {
-                                EncryptedOlmDeliveryWorker.scheduleRecoveryAfterTrustChange(
-                                    appContext,
-                                    currentUserId,
-                                    deviceId,
-                                )
-                            }.onSuccess {
-                                recoveryWorkScheduled = true
-                            }.onFailure { schedulingError ->
-                                Log.w(
-                                    "ChatViewModel",
-                                    "Encrypted sender recovery trigger could not be queued: $messageId",
-                                    schedulingError,
-                                )
-                            }
-                        }
-                    }
-                    Log.w(
-                        "ChatViewModel",
-                        "Message remains in the encrypted local outbox and will be retried: $messageId",
-                        dispatchError,
-                    )
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                // The encrypted pending intent survives ViewModel/process teardown;
-                // the auth-scoped worker resumes it when the app becomes active.
-                throw e
-            } catch (e: Exception) {
-                if (!locallySaved) {
-                    Log.e("ChatViewModel", "Encrypted direct message could not be saved locally: $messageId", e)
-                    onResult(
-                        false,
-                        e.localizedMessage ?: "Message could not be saved securely on this device.",
-                    )
-                } else {
-                    // The message is accepted locally. Keep its encrypted pending
-                    // row and retry on the next auth/startup or network recovery pass.
-                    Log.w(
-                        "ChatViewModel",
-                        "Encrypted direct message is saved locally but delivery scheduling needs recovery: $messageId",
-                        e,
-                    )
-                    onResult(
-                        true,
-                        "Message saved securely on this phone. Delivery will retry when the connection is ready.",
+            if (_requestState.value.status == ChatRequestStatus.NONE) {
+                launch {
+                    chatRequestRepository.markPendingOnFirstMessageIfNeeded(
+                        currentUserId = currentUserId,
+                        otherUserId = otherUserId,
                     )
                 }
             }
+            val result = DirectE2eeMessageService.sendDirectMessage(
+                chatId = chatId,
+                messageId = messageId,
+                text = cleanText,
+                senderId = currentUserId,
+                senderNickname = senderNickname,
+                receiverId = otherUserId,
+                replyTo = replyTarget,
+                sentAtMillis = sentAtMillis,
+                onQueued = {
+                    onQueued()
+                    if (replyOverride == null) {
+                        _replyingTo.value = null
+                    }
+                    onResult(true, null)
+                },
+            )
+            result.onFailure { error ->
+                Log.e("ChatViewModel", "Direct E2EE send failed for $messageId", error)
+                onResult(true, error.localizedMessage ?: "Message could not be sent. Tap the message to retry.")
+            }
         }
     }
+
+    fun sendDisappearingTimerUpdate(
+        timer: DisappearingTimer,
+        currentUserId: String,
+        senderNickname: String,
+        otherUserId: String,
+    ) {
+        val chatId = currentChatId
+        if (chatId.isBlank() || currentUserId.isBlank() || otherUserId.isBlank()) return
+        if (_blockState.value != BlockState.NONE) return
+        val messageId = chatRepository.generateMessageId(chatId) ?: return
+        val fallbackText = if (timer == DisappearingTimer.OFF) {
+            "Disappearing messages were turned off."
+        } else {
+            "Disappearing messages set to ${timer.label.lowercase()}."
+        }
+        val payload = EncryptedMessageContentCodec.encodeDisappearingTimer(
+            timerMs = timer.durationMs,
+            fallbackText = fallbackText,
+        )
+        viewModelScope.launch {
+            DirectE2eeMessageService.sendDirectMessage(
+                chatId = chatId,
+                messageId = messageId,
+                text = payload,
+                senderId = currentUserId,
+                senderNickname = senderNickname,
+                receiverId = otherUserId,
+                sentAtMillis = FirebaseServerClock.now(),
+            )
+        }
+    }
+
+    fun sendPinMessageUpdate(
+        targetMessageId: String,
+        currentUserId: String,
+        senderNickname: String,
+        otherUserId: String,
+    ) {
+        val chatId = currentChatId
+        if (chatId.isBlank() || currentUserId.isBlank() || otherUserId.isBlank()) return
+        if (_blockState.value != BlockState.NONE) return
+        val messageId = chatRepository.generateMessageId(chatId) ?: return
+        val fallbackText = if (targetMessageId.isBlank()) {
+            "Unpinned a message."
+        } else {
+            "Pinned a message."
+        }
+        val payload = EncryptedMessageContentCodec.encodePinMessage(
+            targetMessageId = targetMessageId,
+            fallbackText = fallbackText,
+        )
+        viewModelScope.launch {
+            DirectE2eeMessageService.sendDirectMessage(
+                chatId = chatId,
+                messageId = messageId,
+                text = payload,
+                senderId = currentUserId,
+                senderNickname = senderNickname,
+                receiverId = otherUserId,
+                sentAtMillis = FirebaseServerClock.now(),
+            )
+        }
+    }
+
+    fun retryPendingMessage(
+        message: Message,
+        currentUserId: String,
+        senderNickname: String,
+        otherUserId: String,
+        onResult: (Boolean, String?) -> Unit
+    ) {
+        val chatId = currentChatId
+        if (chatId.isBlank() || currentUserId.isBlank() || otherUserId.isBlank() || message.id.isBlank()) {
+            onResult(false, "Cannot retry this message right now.")
+            return
+        }
+        viewModelScope.launch {
+            val result = DirectE2eeMessageService.sendDirectMessage(
+                chatId = chatId,
+                messageId = message.id,
+                text = message.text,
+                senderId = currentUserId,
+                senderNickname = senderNickname,
+                receiverId = otherUserId,
+                replyTo = message.replyTo,
+                sentAtMillis = message.timestamp,
+            )
+            result
+                .onSuccess { onResult(true, null) }
+                .onFailure { error ->
+                    onResult(false, error.message ?: "Could not resend message.")
+                }
+        }
+    }
+    fun stageDeleteForMe(messageIds: Set<String>): String? {
+        if (currentChatId.isBlank() || messageIds.isEmpty()) {
+            return "No messages selected."
+        }
+        if (messageIds.any { it in _pendingDirectMessageIds.value }) {
+            return "A message is still waiting for encrypted delivery. Try again after it is sent."
+        }
+        if (_replyingTo.value?.id in messageIds) {
+            _replyingTo.value = null
+        }
+        if (_editingMessage.value?.id in messageIds) {
+            _editingMessage.value = null
+        }
+        _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value + messageIds
+        return null
+    }
+
+    fun undoDeleteForMe(messageIds: Set<String>) {
+        if (messageIds.isEmpty()) return
+        _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value - messageIds
+    }
+
     fun deleteMessagesForMe(
         messageIds: Set<String>,
         onResult: (Boolean, String?) -> Unit
     ) {
         val chatId = currentChatId
         if (chatId.isBlank() || messageIds.isEmpty()) {
+            _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value - messageIds
             onResult(false, "No messages selected.")
             return
         }
 
         val ownerUserId = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
         if (ownerUserId.isBlank()) {
+            _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value - messageIds
             onResult(false, "You are not authenticated.")
             return
         }
 
         if (messageIds.any { it in _pendingDirectMessageIds.value }) {
+            _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value - messageIds
             onResult(false, "A message is still waiting for encrypted delivery. Try again after it is sent.")
             return
         }
 
-        viewModelScope.launch {
+        val targetMessages = _messages.value.filter { it.id in messageIds }
+        val encryptedIdsSnapshot = _encryptedMessageIds.value
+        deleteCommitScope.launch {
             for (messageId in messageIds) {
-                if (messageId in _encryptedMessageIds.value) {
+                if (messageId in encryptedIdsSnapshot) {
                     try {
                         encryptedOlmMessageRepository.deleteMessageForMe(
                             ownerUserId = ownerUserId,
@@ -2602,20 +2961,45 @@ class ChatViewModel : ViewModel() {
                             messageId = messageId,
                         )
                     } catch (error: Exception) {
-                        onResult(false, error.localizedMessage ?: "Could not delete encrypted message for you.")
+                        _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value - messageIds
+                        withContext(Dispatchers.Main) {
+                            onResult(false, error.localizedMessage ?: "Could not delete encrypted message for you.")
+                        }
                         return@launch
                     }
                 } else {
                     val result = chatRepository.deleteMessageForMe(chatId, messageId)
                     if (result.isFailure) {
-                        onResult(false, result.exceptionOrNull()?.message ?: "Could not delete message for you.")
+                        _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value - messageIds
+                        withContext(Dispatchers.Main) {
+                            onResult(false, result.exceptionOrNull()?.message ?: "Could not delete message for you.")
+                        }
                         return@launch
                     }
                 }
             }
-            onResult(true, null)
+            _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value - messageIds
+            withContext(Dispatchers.Main) {
+                onResult(true, null)
+            }
+            delay(350L)
+            EncryptedMediaCache.deleteMediaForMessages(
+                InChatApplication.instance,
+                targetMessages,
+            )
         }
     }
+
+    private fun Message.replyQuoteText(): String =
+        text.trim().ifBlank {
+            val isViewOnce = attachment?.viewOnce == true
+            when (attachment?.type) {
+                "photo" -> if (isViewOnce) "View once photo" else "Photo"
+                "video" -> if (isViewOnce) "View once video" else "Video"
+                "audio" -> "Voice message"
+                else -> ""
+            }
+        }
 
     fun deleteMessagesForEveryone(
         messageIds: Set<String>,
@@ -2640,16 +3024,40 @@ class ChatViewModel : ViewModel() {
             onResult(false, "You can only delete your own messages for everyone.")
             return
         }
+        val now = FirebaseServerClock.now()
+        if (selectedMessages.any { it.timestamp <= 0L || (now - it.timestamp).coerceAtLeast(0L) >= DELETE_FOR_EVERYONE_WINDOW_MS }) {
+            onResult(false, "Messages older than 7 days can no longer be deleted for everyone.")
+            return
+        }
+        if (_replyingTo.value?.id in messageIds) {
+            _replyingTo.value = null
+        }
+        if (_editingMessage.value?.id in messageIds) {
+            _editingMessage.value = null
+        }
 
         viewModelScope.launch {
-            for (messageId in messageIds) {
-                val result = chatRepository.deleteMessage(chatId, messageId)
-                if (result.isFailure) {
-                    onResult(false, result.exceptionOrNull()?.message ?: "Could not delete message for everyone.")
-                    return@launch
+            val result = DirectE2eeMessageService.deleteMessagesForEveryone(
+                chatId = chatId,
+                messageIds = selectedMessages.map { it.id },
+                senderId = currentUserId,
+            )
+            if (result.isFailure) {
+                onResult(false, result.exceptionOrNull()?.message ?: "Could not delete messages for everyone.")
+                return@launch
+            }
+            val attachmentRepo = CloudflareAttachmentRepository()
+            for (msg in selectedMessages) {
+                val mediaId = msg.attachment?.storageKey
+                if (!mediaId.isNullOrBlank() && !mediaId.startsWith("uploading_")) {
+                    launch(Dispatchers.IO) {
+                        runCatching { attachmentRepo.deleteEncryptedMedia(mediaId) }
+                    }
                 }
             }
             onResult(true, null)
+            delay(350L)
+            EncryptedMediaCache.deleteMediaForMessages(InChatApplication.instance, selectedMessages)
         }
     }
 
@@ -2667,6 +3075,9 @@ class ChatViewModel : ViewModel() {
         }
 
         viewModelScope.launch {
+            _pendingDeleteForMeIds.value = emptySet()
+            _replyingTo.value = null
+            _editingMessage.value = null
             val result = chatRepository.clearChatForMe(chatId, pendingIds)
             if (result.isFailure) {
                 onResult(false, result.exceptionOrNull()?.message)
@@ -2683,9 +3094,13 @@ class ChatViewModel : ViewModel() {
                 )
                 if (currentChatId == chatId) {
                     _pendingDirectMessageIds.value = emptySet()
+                    _failedDirectMessageIds.value = emptySet()
                     _pendingMessageIds.value = _legacyPendingMessageIds.value
                 }
+                val snapshotMessages = _messages.value
                 onResult(true, null)
+                delay(350L)
+                EncryptedMediaCache.deleteMediaForMessages(InChatApplication.instance, snapshotMessages)
             } catch (error: Exception) {
                 onResult(
                     false,
@@ -2693,6 +3108,49 @@ class ChatViewModel : ViewModel() {
                 )
             }
         }
+    }
+
+    private fun mergeDirectTimelineMessages(
+        chatId: String,
+        currentUserId: String,
+        otherUserNickname: String,
+        legacyMessages: List<Message>,
+        encryptedMessages: List<DecryptedOlmMessage>,
+        pendingDirectMessages: List<com.example.inchat.crypto.PendingDirectMessageIntent>,
+    ): List<Message> {
+        val encryptedIds = encryptedMessages.mapTo(mutableSetOf()) { it.messageId }
+        val pendingIds = pendingDirectMessages.mapTo(mutableSetOf()) { it.messageId }
+        if (currentChatId == chatId) {
+            _encryptedMessageIds.value = encryptedIds
+            _pendingDirectMessageIds.value = pendingIds
+            _pendingMessageIds.value = _legacyPendingMessageIds.value + pendingIds
+        }
+
+        val encryptedTimelineMessages = encryptedMessages.map { encrypted ->
+            encrypted.toTimelineMessage(
+                currentUserId = currentUserId,
+                otherUserNickname = otherUserNickname,
+            )
+        }
+        val pendingTimelineMessages = pendingDirectMessages
+            .filterNot { it.messageId in encryptedIds }
+            .map { pending ->
+                val content = EncryptedMessageContentCodec.decode(pending.plaintext)
+                Message(
+                    id = pending.messageId,
+                    senderId = currentUserId,
+                    senderNickname = "You",
+                    text = content.text,
+                    timestamp = pending.sentAtMillis,
+                    replyTo = content.replyTo,
+                    attachment = content.media?.toAttachment(),
+                )
+            }
+        val hiddenLegacyIds = encryptedIds + pendingIds
+        return (legacyMessages.filterNot { it.id in hiddenLegacyIds } +
+            encryptedTimelineMessages +
+            pendingTimelineMessages)
+            .sortedWith(compareBy<Message> { it.timestamp }.thenBy { it.id })
     }
 
     /**
@@ -2704,6 +3162,11 @@ class ChatViewModel : ViewModel() {
         otherUserNickname: String
     ): Message {
         val content = EncryptedMessageContentCodec.decode(text)
+        val sysEvent = when (content.controlType) {
+            "disappearing_timer" -> "disappearing_messages"
+            "pin_message" -> "pin_message"
+            else -> ""
+        }
         return Message(
             id = messageId,
             senderId = senderUserId,
@@ -2711,7 +3174,188 @@ class ChatViewModel : ViewModel() {
             text = content.text,
             timestamp = sentAtMillis,
             replyTo = content.replyTo,
+            attachment = content.media?.toAttachment(),
+            systemEvent = sysEvent,
         )
+    }
+
+    fun sendMediaFromUri(
+        context: Context,
+        uri: Uri,
+        caption: String = "",
+        viewOnce: Boolean = false,
+        currentUserId: String,
+        senderNickname: String,
+        otherUserId: String,
+        onResult: (Boolean, String?) -> Unit,
+    ) {
+        val chatId = currentChatId
+        if (chatId.isBlank() || currentUserId.isBlank() || otherUserId.isBlank()) {
+            onResult(false, "Chat is not ready yet.")
+            return
+        }
+        if (_blockState.value != BlockState.NONE) {
+            onResult(false, "Cannot send media in a blocked chat.")
+            return
+        }
+        if (_requestState.value.status == ChatRequestStatus.DECLINED) {
+            onResult(false, "This message request was declined.")
+            return
+        }
+        val reply = _replyingTo.value?.let {
+            ReplyTo(
+                messageId = it.id,
+                senderId = it.senderId,
+                senderNickname = if (it.senderId == currentUserId || it.senderNickname == "You") {
+                    senderNickname
+                } else {
+                    it.senderNickname
+                },
+                text = it.replyQuoteText(),
+            )
+        }
+        _replyingTo.value = null
+        val cleanCaption = caption.trim()
+        val messageId = database.getReference("chats").child(chatId).child("messages").push().key
+            ?: "media_${System.currentTimeMillis()}"
+        val sentAtMillis = FirebaseServerClock.now()
+        val optimisticMessage = Message(
+            id = messageId,
+            senderId = currentUserId,
+            senderNickname = "You",
+            text = cleanCaption,
+            timestamp = sentAtMillis,
+            replyTo = reply,
+            attachment = OptimisticMediaOutbox.buildOptimisticAttachment(
+                context = context.applicationContext,
+                uri = uri,
+                messageId = messageId,
+                viewOnce = viewOnce,
+            ),
+        )
+        OptimisticMediaOutbox.add(chatId, optimisticMessage)
+
+        viewModelScope.launch {
+            val uploaded = withContext(Dispatchers.IO) {
+                EncryptedMediaSender.prepareEncryptAndUploadFromUri(
+                    context = context.applicationContext,
+                    uri = uri,
+                    viewOnce = viewOnce,
+                )
+            }
+            val envelope = uploaded.getOrElse { error ->
+                OptimisticMediaOutbox.remove(chatId, messageId)
+                onResult(false, error.localizedMessage ?: "Could not upload encrypted media.")
+                return@launch
+            }
+            val sendResult = DirectE2eeMessageService.sendDirectMessage(
+                chatId = chatId,
+                messageId = messageId,
+                text = cleanCaption,
+                senderId = currentUserId,
+                senderNickname = senderNickname,
+                receiverId = otherUserId,
+                replyTo = reply,
+                sentAtMillis = sentAtMillis,
+                mediaEnvelope = envelope,
+            )
+            OptimisticMediaOutbox.remove(chatId, messageId)
+            if (sendResult.isSuccess) {
+                if (_requestState.value.status == ChatRequestStatus.NONE) {
+                    chatRequestRepository.markPendingOnFirstMessageIfNeeded(
+                        currentUserId = currentUserId,
+                        otherUserId = otherUserId,
+                    )
+                }
+                onResult(true, null)
+            } else {
+                onResult(false, sendResult.exceptionOrNull()?.localizedMessage ?: "Media send failed.")
+            }
+        }
+    }
+
+    fun sendVoiceNote(
+        context: Context,
+        audioFile: File,
+        currentUserId: String,
+        senderNickname: String,
+        otherUserId: String,
+        onResult: (Boolean, String?) -> Unit,
+    ) {
+        val chatId = currentChatId
+        if (chatId.isBlank() || currentUserId.isBlank() || otherUserId.isBlank()) {
+            onResult(false, "Chat is not ready yet.")
+            return
+        }
+        if (_blockState.value != BlockState.NONE) {
+            onResult(false, "Cannot send voice note in a blocked chat.")
+            return
+        }
+        if (_requestState.value.status == ChatRequestStatus.DECLINED) {
+            onResult(false, "This message request was declined.")
+            return
+        }
+        val reply = _replyingTo.value?.let {
+            ReplyTo(
+                messageId = it.id,
+                senderId = it.senderId,
+                senderNickname = if (it.senderId == currentUserId || it.senderNickname == "You") {
+                    senderNickname
+                } else {
+                    it.senderNickname
+                },
+                text = it.replyQuoteText(),
+            )
+        }
+        _replyingTo.value = null
+        val messageId = database.getReference("chats").child(chatId).child("messages").push().key
+            ?: "voice_${System.currentTimeMillis()}"
+        val sentAtMillis = FirebaseServerClock.now()
+        val optimisticMessage = Message(
+            id = messageId,
+            senderId = currentUserId,
+            senderNickname = "You",
+            text = "",
+            timestamp = sentAtMillis,
+            replyTo = reply,
+            attachment = OptimisticMediaOutbox.buildOptimisticAudioAttachment(audioFile, messageId),
+        )
+        OptimisticMediaOutbox.add(chatId, optimisticMessage)
+
+        viewModelScope.launch {
+            val uploaded = withContext(Dispatchers.IO) {
+                EncryptedMediaSender.prepareEncryptAndUploadAudio(context.applicationContext, audioFile)
+            }
+            audioFile.delete()
+            val envelope = uploaded.getOrElse { error ->
+                OptimisticMediaOutbox.remove(chatId, messageId)
+                onResult(false, error.localizedMessage ?: "Could not upload voice note.")
+                return@launch
+            }
+            val sendResult = DirectE2eeMessageService.sendDirectMessage(
+                chatId = chatId,
+                messageId = messageId,
+                text = "",
+                senderId = currentUserId,
+                senderNickname = senderNickname,
+                receiverId = otherUserId,
+                replyTo = reply,
+                sentAtMillis = sentAtMillis,
+                mediaEnvelope = envelope,
+            )
+            OptimisticMediaOutbox.remove(chatId, messageId)
+            if (sendResult.isSuccess) {
+                if (_requestState.value.status == ChatRequestStatus.NONE) {
+                    chatRequestRepository.markPendingOnFirstMessageIfNeeded(
+                        currentUserId = currentUserId,
+                        otherUserId = otherUserId,
+                    )
+                }
+                onResult(true, null)
+            } else {
+                onResult(false, sendResult.exceptionOrNull()?.localizedMessage ?: "Voice note send failed.")
+            }
+        }
     }
 
     /*
@@ -2799,6 +3443,86 @@ class ChatViewModel : ViewModel() {
      * CLEAR CHAT STATE
      * =========================================================
      */
+    private fun captureConversationReadCursor(
+        currentUserId: String,
+        chatId: String
+    ) {
+        readCursorRefreshJob?.cancel()
+        isReadCursorCapturePending = true
+        readMarkIssuedForCursorCapture = false
+        val cachedOwnRead = readSavedOwnReadCursor(currentUserId, chatId).takeIf { it > 0L }
+        if (_newMessagesAfterTimestamp.value == null && cachedOwnRead != null) {
+            _newMessagesAfterTimestamp.value = cachedOwnRead
+        }
+
+        readCursorRefreshJob = viewModelScope.launch {
+            if (isChatVisible && _blockState.value == BlockState.NONE) {
+                launch {
+                    chatRepository.markReadReceiptImmediately(
+                        currentUserId = currentUserId,
+                        chatId = chatId,
+                        sendReadReceipt = _readReceiptsEnabled.value,
+                    )
+                }
+            }
+            val previousReadTimestamp = try {
+                kotlinx.coroutines.withTimeoutOrNull(2_500L) {
+                    chatRepository.getConversationReadTimestamp(
+                        currentUserId = currentUserId,
+                        chatId = chatId
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(
+                    "ChatViewModel",
+                    "Previous read cursor unavailable; NEW divider will be omitted.",
+                    e
+                )
+                null
+            }
+
+            if (currentChatId == chatId) {
+                if (previousReadTimestamp != null) {
+                    saveOwnReadCursor(currentUserId, chatId, previousReadTimestamp)
+                    _newMessagesAfterTimestamp.value = previousReadTimestamp.takeIf { it > 0L }
+                }
+                isReadCursorCapturePending = false
+
+                if (
+                    isChatVisible &&
+                    _chatReady.value &&
+                    _readyChatId.value == chatId &&
+                    !readMarkIssuedForCursorCapture
+                ) {
+                    markVisibleConversationRead(currentUserId)
+                }
+            }
+        }
+    }
+
+    private fun markVisibleConversationRead(currentUserId: String) {
+        if (readMarkIssuedForCursorCapture) return
+
+        val newestIncomingTimestamp = _messages.value
+            .asSequence()
+            .filter { it.senderId != currentUserId && it.timestamp > 0L }
+            .maxOfOrNull { it.timestamp }
+            ?: 0L
+
+        if (newestIncomingTimestamp > lastMarkedReadTimestamp) {
+            lastMarkedReadTimestamp = newestIncomingTimestamp
+        }
+        saveOwnReadCursor(
+            currentUserId,
+            currentChatId,
+            maxOf(newestIncomingTimestamp, FirebaseServerClock.now()),
+        )
+        readMarkIssuedForCursorCapture = true
+        markConversationRead(currentUserId)
+    }
+
     fun setChatVisible(
         currentUserId: String,
         visible: Boolean
@@ -2808,9 +3532,13 @@ class ChatViewModel : ViewModel() {
 
         if (visible) {
             if (_chatReady.value && _readyChatId.value == currentChatId) {
-                markConversationRead(currentUserId)
+                captureConversationReadCursor(currentUserId, currentChatId)
             }
         } else {
+            isReadCursorCapturePending = false
+            readMarkIssuedForCursorCapture = false
+            readCursorRefreshJob?.cancel()
+            readCursorRefreshJob = null
             clearChatState()
         }
     }
@@ -2894,8 +3622,74 @@ class ChatViewModel : ViewModel() {
         typingPreferenceJob?.cancel()
         typingResetJob?.cancel()
         blockListenerJob?.cancel()
+        requestStateJob?.cancel()
         chatRepository.clearOlderMessagePages(currentChatId)
 
         super.onCleared()
+    }
+
+    private fun startRequestStateListener(
+        chatId: String,
+        currentUserId: String,
+        otherUserId: String,
+    ) {
+        requestStateJob?.cancel()
+        requestStateJob = viewModelScope.launch {
+            chatRequestRepository
+                .observeRequestState(
+                    currentUserId = currentUserId,
+                    otherUserId = otherUserId,
+                )
+                .collect { state ->
+                    saveRequestStatus(currentUserId, chatId, state.status)
+                    if (currentChatId == chatId) {
+                        _requestState.value = state
+                    }
+                }
+        }
+    }
+
+    fun acceptChatRequest(
+        currentUserId: String,
+        otherUserId: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
+    ) {
+        viewModelScope.launch {
+            chatRequestRepository
+                .acceptRequest(
+                    currentUserId = currentUserId,
+                    otherUserId = otherUserId,
+                )
+                .onSuccess { onResult(true, null) }
+                .onFailure { error ->
+                    onResult(false, error.localizedMessage ?: "Could not accept message request.")
+                }
+        }
+    }
+
+    fun declineChatRequest(
+        currentUserId: String,
+        otherUserId: String,
+        onResult: (Boolean, String?) -> Unit = { _, _ -> },
+    ) {
+        val chatId = chatRepository.getChatRoomId(currentUserId, otherUserId)
+        viewModelScope.launch {
+            chatRequestRepository
+                .declineRequest(
+                    currentUserId = currentUserId,
+                    otherUserId = otherUserId,
+                )
+                .onSuccess {
+                    conversationPreferencesRepository.setHidden(
+                        currentUserId = currentUserId,
+                        chatId = chatId,
+                        hidden = true,
+                    )
+                    onResult(true, null)
+                }
+                .onFailure { error ->
+                    onResult(false, error.localizedMessage ?: "Could not decline message request.")
+                }
+        }
     }
 }

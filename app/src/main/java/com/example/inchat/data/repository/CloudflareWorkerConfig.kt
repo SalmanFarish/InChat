@@ -12,6 +12,9 @@ object CloudflareWorkerConfig {
 
     const val API_BASE_URL = BASE_URL + "/v1"
 
+    const val TURN_WORKER_URL =
+        "https://inchat-turn-worker.s91670002.workers.dev/turn-creds"
+
     /**
      * Keep the new mailbox transport disabled until its Durable Object
      * migration is deployed and OLM_MAILBOX_RETENTION_MS is configured.

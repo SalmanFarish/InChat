@@ -1,7 +1,9 @@
 package com.example.inchat.data.repository
 
+import android.content.Context
 import android.util.Log
 
+import com.example.inchat.InChatApplication
 import com.example.inchat.ui.chat.ChatTheme
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
@@ -12,8 +14,35 @@ import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.tasks.await
+import java.util.concurrent.ConcurrentHashMap
 
 class ChatAppearanceRepository {
+
+    companion object {
+        private const val PREFS_NAME = "inchat_chat_themes"
+        private val themeCache = ConcurrentHashMap<String, String>()
+    }
+
+    private fun prefs() =
+        InChatApplication.instance.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun getCachedTheme(chatId: String): String? {
+        if (chatId.isBlank()) return null
+        return themeCache[chatId] ?: prefs().getString(chatId, null)?.takeIf(String::isNotBlank)?.also {
+            themeCache[chatId] = it
+        }
+    }
+
+    private fun cacheTheme(chatId: String, themeId: String?) {
+        if (chatId.isBlank()) return
+        if (themeId.isNullOrBlank()) {
+            themeCache.remove(chatId)
+            prefs().edit().remove(chatId).apply()
+        } else {
+            themeCache[chatId] = themeId
+            prefs().edit().putString(chatId, themeId).apply()
+        }
+    }
 
     private val database =
         FirebaseDatabase.getInstance()
@@ -56,6 +85,7 @@ class ChatAppearanceRepository {
                                 String::class.java
                             )
 
+                        cacheTheme(chatId, themeId)
                         trySend(
                             themeId
                         )
@@ -151,6 +181,7 @@ class ChatAppearanceRepository {
                 themeRef
                     .setValue(themeId)
                     .await()
+                cacheTheme(chatId, themeId)
             } catch (primaryError: Exception) {
                 val legacyId =
                     ChatTheme.legacyIdFor(themeId)
@@ -169,6 +200,7 @@ class ChatAppearanceRepository {
                 themeRef
                     .setValue(legacyId)
                     .await()
+                cacheTheme(chatId, legacyId)
             }
 
             Result.success(Unit)

@@ -4,9 +4,14 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.inchat.data.model.Presence
 import com.example.inchat.data.model.User
+import com.example.inchat.data.repository.ChatRequestRepository
+import com.example.inchat.data.repository.ModerationRepository
 import com.example.inchat.data.repository.PresenceRepository
 import com.example.inchat.data.repository.UserRepository
+import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -32,6 +37,12 @@ class PublicProfileViewModel : ViewModel() {
     private val userRepository =
         UserRepository()
 
+    private val chatRequestRepository =
+        ChatRequestRepository()
+
+    private val moderationRepository =
+        ModerationRepository()
+
     private val _uiState =
         MutableStateFlow<PublicProfileUiState>(
             PublicProfileUiState.Loading
@@ -50,10 +61,27 @@ class PublicProfileViewModel : ViewModel() {
             StateFlow<Presence> =
         _presence.asStateFlow()
 
+    private val _canCall =
+        MutableStateFlow<Boolean?>(null)
+
+    val canCall:
+            StateFlow<Boolean?> =
+        _canCall.asStateFlow()
+
+    private val _isBlocked =
+        MutableStateFlow(false)
+
+    val isBlocked:
+            StateFlow<Boolean> =
+        _isBlocked.asStateFlow()
+
     private var loadedProfileKey:
             String? = null
 
     private var presenceJob:
+            Job? = null
+
+    private var callEligibilityJob:
             Job? = null
 
     fun loadProfile(
@@ -93,7 +121,20 @@ class PublicProfileViewModel : ViewModel() {
             loadedProfileKey ==
             normalizedKey
         ) {
-
+            (_uiState.value as? PublicProfileUiState.Success)?.user?.let { existingUser ->
+                if (presenceJob?.isActive != true) {
+                    presenceJob = viewModelScope.launch {
+                        PresenceRepository
+                            .observePresence(existingUser.uid)
+                            .collect { presenceValue ->
+                                _presence.value = presenceValue
+                            }
+                    }
+                }
+                if (callEligibilityJob?.isActive != true && _canCall.value == null) {
+                    startCallEligibilityObserver(existingUser.uid)
+                }
+            }
             return
         }
 
@@ -102,19 +143,14 @@ class PublicProfileViewModel : ViewModel() {
 
         presenceJob?.cancel()
         presenceJob = null
+        callEligibilityJob?.cancel()
+        callEligibilityJob = null
+        _canCall.value = null
+        _isBlocked.value = false
+        _presence.value = Presence()
+        _uiState.value = PublicProfileUiState.Loading
 
         viewModelScope.launch {
-
-            /*
-             * Never clear an already-visible profile while refreshing.
-             * This avoids a loading flash when a profile is revisited.
-             */
-            if (
-                _uiState.value !is PublicProfileUiState.Success
-            ) {
-                _uiState.value =
-                    PublicProfileUiState.Loading
-            }
 
             try {
 
@@ -174,6 +210,8 @@ class PublicProfileViewModel : ViewModel() {
                             }
                     }
 
+                startCallEligibilityObserver(user.uid)
+
             } catch (e: Exception) {
 
                 _uiState.value =
@@ -184,9 +222,72 @@ class PublicProfileViewModel : ViewModel() {
         }
     }
 
+    private fun startCallEligibilityObserver(targetUid: String) {
+        val currentUid =
+            FirebaseAuth
+                .getInstance()
+                .currentUser
+                ?.uid
+                .orEmpty()
+
+        if (currentUid.isBlank() || currentUid == targetUid || targetUid.isBlank()) {
+            _canCall.value = false
+            _isBlocked.value = false
+            return
+        }
+
+        callEligibilityJob?.cancel()
+        callEligibilityJob =
+            viewModelScope.launch {
+                chatRequestRepository
+                    .observeRequestState(
+                        currentUserId = currentUid,
+                        otherUserId = targetUid,
+                    )
+                    .collect { requestState ->
+                        val (blockedByMe, blockedByThem) = coroutineScope {
+                            val byMe = async {
+                                runCatching {
+                                    moderationRepository.isUserBlocked(
+                                        currentUid,
+                                        targetUid,
+                                    )
+                                }.getOrDefault(false)
+                            }
+                            val byThem = async {
+                                runCatching {
+                                    moderationRepository.isUserBlocked(
+                                        targetUid,
+                                        currentUid,
+                                    )
+                                }.getOrDefault(false)
+                            }
+                            byMe.await() to byThem.await()
+                        }
+                        val blocked = blockedByMe || blockedByThem
+                        _isBlocked.value = blocked
+                        _canCall.value = requestState.canCall && !blocked
+                    }
+            }
+    }
+
+    fun reset() {
+        loadedProfileKey = null
+        presenceJob?.cancel()
+        presenceJob = null
+        callEligibilityJob?.cancel()
+        callEligibilityJob = null
+        _canCall.value = null
+        _isBlocked.value = false
+        _presence.value = Presence()
+        _uiState.value = PublicProfileUiState.Loading
+    }
+
     override fun onCleared() {
 
         presenceJob?.cancel()
         presenceJob = null
+        callEligibilityJob?.cancel()
+        callEligibilityJob = null
     }
 }

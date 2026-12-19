@@ -2,12 +2,12 @@ package com.example.inchat.ui.theme
 
 import androidx.compose.material3.Typography
 import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontVariation
-import androidx.compose.ui.text.googlefonts.Font
-import androidx.compose.ui.text.googlefonts.GoogleFont
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import com.example.inchat.R
 
 /*
  * InChat Typography
@@ -20,28 +20,62 @@ import androidx.compose.ui.unit.sp
  * - Small, restrained metadata
  * - Controlled letter spacing
  */
-private val googleSansFlexFont = GoogleFont("Google Sans Flex")
-
 val GoogleSansFlex = FontFamily(
     Font(
-        googleFont = googleSansFlexFont,
+        resId = R.font.google_sans_flex,
+        weight = FontWeight.Light,
+        variationSettings = FontVariation.Settings(
+            FontVariation.weight(300),
+            FontVariation.Setting("ROND", 100f),
+        )
+    ),
+    Font(
+        resId = R.font.google_sans_flex,
         weight = FontWeight.Normal,
-        variationSettings = FontVariation.Settings(FontVariation.weight(400))
+        variationSettings = FontVariation.Settings(
+            FontVariation.weight(400),
+            FontVariation.Setting("ROND", 100f),
+        )
     ),
     Font(
-        googleFont = googleSansFlexFont,
+        resId = R.font.google_sans_flex,
         weight = FontWeight.Medium,
-        variationSettings = FontVariation.Settings(FontVariation.weight(500))
+        variationSettings = FontVariation.Settings(
+            FontVariation.weight(500),
+            FontVariation.Setting("ROND", 100f),
+        )
     ),
     Font(
-        googleFont = googleSansFlexFont,
-        weight = FontWeight.Medium,
-        variationSettings = FontVariation.Settings(FontVariation.weight(600))
+        resId = R.font.google_sans_flex,
+        weight = FontWeight.SemiBold,
+        variationSettings = FontVariation.Settings(
+            FontVariation.weight(600),
+            FontVariation.Setting("ROND", 100f),
+        )
     ),
     Font(
-        googleFont = googleSansFlexFont,
-        weight = FontWeight.Medium,
-        variationSettings = FontVariation.Settings(FontVariation.weight(700))
+        resId = R.font.google_sans_flex,
+        weight = FontWeight.Bold,
+        variationSettings = FontVariation.Settings(
+            FontVariation.weight(700),
+            FontVariation.Setting("ROND", 100f),
+        )
+    ),
+    Font(
+        resId = R.font.google_sans_flex,
+        weight = FontWeight.ExtraBold,
+        variationSettings = FontVariation.Settings(
+            FontVariation.weight(800),
+            FontVariation.Setting("ROND", 100f),
+        )
+    ),
+    Font(
+        resId = R.font.google_sans_flex,
+        weight = FontWeight.Black,
+        variationSettings = FontVariation.Settings(
+            FontVariation.weight(900),
+            FontVariation.Setting("ROND", 100f),
+        )
     )
 )
 

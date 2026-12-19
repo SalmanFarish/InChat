@@ -8,8 +8,7 @@ import kotlinx.coroutines.coroutineScope
 import com.example.inchat.data.local.LocalChatDatabase
 import com.example.inchat.data.repository.CloudflareWorkerConfig
 import com.example.inchat.data.worker.EncryptedOlmDeliveryWorker
-import com.example.inchat.data.worker.EncryptedOlmInboxWorker
-import com.example.inchat.data.worker.FcmTokenRegistrationWorker
+import com.example.inchat.data.worker.EncryptedOlmDeviceWorkScheduler
 import com.google.firebase.auth.FirebaseAuth
 
 /**
@@ -105,12 +104,11 @@ internal class OlmDirectMessageSendCoordinatorFactory(
             auth = auth,
             onDeviceReady = { ownerUserId, deviceId ->
                 runCatching {
-                    EncryptedOlmInboxWorker.schedule(
+                    EncryptedOlmDeviceWorkScheduler.ensureInboxAndPushScheduledOnce(
                         context = appContext,
                         ownerUserId = ownerUserId,
-                        recipientDeviceId = deviceId,
+                        deviceId = deviceId,
                     )
-                    FcmTokenRegistrationWorker.enqueue(appContext, ownerUserId)
                 }.onFailure { error ->
                     Log.w(TAG, "Encrypted inbox and push registration could not be scheduled yet.", error)
                 }

@@ -10,21 +10,29 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.outlined.ErrorOutline
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Text
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.inchat.data.model.Message
 import com.example.inchat.data.repository.FirebaseServerClock
 import kotlinx.coroutines.delay
@@ -68,7 +76,7 @@ fun rememberDeliveryStatusClock(
         while (true) {
 
             clock =
-                System.currentTimeMillis()
+                FirebaseServerClock.now()
 
             delay(
                 15_000L
@@ -78,6 +86,8 @@ fun rememberDeliveryStatusClock(
 
     return clock
 }
+
+internal const val RECEIPT_CLOCK_TOLERANCE_MS = 5_000L
 
 fun getMessageDeliveryStatus(
     message: Message,
@@ -103,7 +113,7 @@ fun getMessageDeliveryStatus(
     if (
         otherUserReadTimestamp > 0L &&
         message.timestamp > 0L &&
-        otherUserReadTimestamp >= message.timestamp
+        otherUserReadTimestamp + RECEIPT_CLOCK_TOLERANCE_MS >= message.timestamp
     ) {
         return MessageDeliveryStatus.SEEN
     }
@@ -111,7 +121,7 @@ fun getMessageDeliveryStatus(
     if (
         otherUserDeliveredTimestamp > 0L &&
         message.timestamp > 0L &&
-        otherUserDeliveredTimestamp >= message.timestamp
+        otherUserDeliveredTimestamp + RECEIPT_CLOCK_TOLERANCE_MS >= message.timestamp
     ) {
         return MessageDeliveryStatus.DELIVERED
     }
@@ -182,8 +192,12 @@ fun MessageDeliveryIndicator(
                 tint = tint
             )
             MessageDeliveryStatus.SENDING -> DeliveryPulse(tint)
-            MessageDeliveryStatus.WAITING_FOR_CONNECTION ->
-                Text(text = "!", fontSize = 11.sp, color = tint, maxLines = 1)
+            MessageDeliveryStatus.WAITING_FOR_CONNECTION -> Icon(
+                imageVector = Icons.Outlined.ErrorOutline,
+                contentDescription = "Not sent",
+                modifier = Modifier.size(13.dp),
+                tint = MaterialTheme.colorScheme.error
+            )
             MessageDeliveryStatus.NONE -> Unit
         }
     }
@@ -192,20 +206,33 @@ fun MessageDeliveryIndicator(
 @Composable
 internal fun DeliveryPulse(tint: androidx.compose.ui.graphics.Color) {
     val transition = rememberInfiniteTransition(label = "delivery-pulse")
-    val alpha = transition.animateFloat(
-        initialValue = 0.32f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(520),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "delivery-pulse-alpha"
-    ).value
+    val dotProgress = listOf(0, 120, 240).map { delayMs ->
+        transition.animateFloat(
+            initialValue = 0f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 460, delayMillis = delayMs),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "delivery-dot-$delayMs"
+        ).value
+    }
 
-    Text(
-        text = "•••",
-        fontSize = 9.sp,
-        color = tint.copy(alpha = alpha),
-        maxLines = 1
-    )
+    Row(
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        dotProgress.forEach { progress ->
+            Box(
+                modifier = Modifier
+                    .size(3.dp)
+                    .graphicsLayer {
+                        translationY = -progress * 2.dp.toPx()
+                        alpha = 0.35f + progress * 0.65f
+                    }
+                    .clip(CircleShape)
+                    .background(tint)
+            )
+        }
+    }
 }

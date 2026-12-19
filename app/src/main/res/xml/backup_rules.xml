@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!-- Chat history is already synced to Firebase; do not copy the local message cache into backups. -->
+    <!-- Chat history and E2EE keys/preferences must never be copied into cloud backups. -->
     <exclude domain="database" path="." />
+    <exclude domain="sharedpref" path="." />
 </full-backup-content>

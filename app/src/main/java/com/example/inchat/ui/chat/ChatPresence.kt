@@ -1,8 +1,12 @@
 package com.example.inchat.ui.chat
 
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -14,15 +18,18 @@ import androidx.compose.runtime.setValue
 import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.inchat.data.model.Presence
 import com.example.inchat.data.repository.FirebaseServerClock
 
 @Composable
 fun PresenceStatus(
     presence: Presence,
-    isTyping: Boolean
+    isTyping: Boolean,
+    secondaryColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    accentColor: Color = MaterialTheme.colorScheme.primary,
 ) {
     var clock by remember {
         mutableLongStateOf(FirebaseServerClock.now())
@@ -49,10 +56,7 @@ fun PresenceStatus(
                     .typography
                     .labelSmall,
 
-            color =
-                MaterialTheme
-                    .colorScheme
-                    .primary
+            color = accentColor
         )
 
         return
@@ -68,24 +72,17 @@ fun PresenceStatus(
                 Alignment.CenterVertically
         ) {
 
-            Text(
-
-                text =
-                    "●",
-
-                fontSize =
-                    9.sp,
-
-                color =
-                    MaterialTheme
-                        .colorScheme
-                        .primary
+            Box(
+                modifier = Modifier
+                    .size(6.dp)
+                    .clip(CircleShape)
+                    .background(accentColor)
             )
 
             Spacer(
                 modifier =
                     Modifier.width(
-                        4.dp
+                        5.dp
                     )
             )
 
@@ -99,10 +96,7 @@ fun PresenceStatus(
                         .typography
                         .labelSmall,
 
-                color =
-                    MaterialTheme
-                        .colorScheme
-                        .onSurfaceVariant
+                color = secondaryColor
             )
         }
 
@@ -121,10 +115,7 @@ fun PresenceStatus(
                     .typography
                     .labelSmall,
 
-            color =
-                MaterialTheme
-                    .colorScheme
-                    .onSurfaceVariant
+            color = secondaryColor
         )
     }
 }

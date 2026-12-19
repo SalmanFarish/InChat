@@ -11,37 +11,49 @@ import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.outlined.ContentCopy
+import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.outlined.DeleteForever
 import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
+import com.example.inchat.ui.components.M3ContentCopyIcon
 import com.example.inchat.ui.theme.InChatMotion
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun MessageSelectionTopBar(
     selectedCount: Int,
     canDeleteForEveryone: Boolean,
+    canCopy: Boolean = true,
+    canForward: Boolean = false,
     onClose: () -> Unit,
     onCopy: () -> Unit,
+    onForward: () -> Unit = {},
     onDeleteForMe: () -> Unit,
-    onDeleteForEveryone: () -> Unit
+    onDeleteForEveryone: () -> Unit,
+    containerColor: Color = MaterialTheme.colorScheme.background,
+    contentColor: Color = MaterialTheme.colorScheme.onBackground,
 ) {
     TopAppBar(
         navigationIcon = {
-            IconButton(onClick = onClose) {
+            IconButton(
+                onClick = onClose,
+                shapes = IconButtonDefaults.shapes(),
+            ) {
                 Icon(
-                    imageVector = Icons.Default.Close,
+                    imageVector = Icons.Rounded.Close,
                     contentDescription = "Exit message selection"
                 )
             }
@@ -73,13 +85,32 @@ fun MessageSelectionTopBar(
             }
         },
         actions = {
-            IconButton(onClick = onCopy) {
-                Icon(
-                    imageVector = Icons.Outlined.ContentCopy,
-                    contentDescription = "Copy selected messages"
-                )
+            if (canCopy) {
+                IconButton(
+                    onClick = onCopy,
+                    shapes = IconButtonDefaults.shapes(),
+                ) {
+                    Icon(
+                        imageVector = M3ContentCopyIcon,
+                        contentDescription = "Copy selected messages"
+                    )
+                }
             }
-            IconButton(onClick = onDeleteForMe) {
+            if (canForward) {
+                IconButton(
+                    onClick = onForward,
+                    shapes = IconButtonDefaults.shapes(),
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Redo,
+                        contentDescription = "Forward selected messages"
+                    )
+                }
+            }
+            IconButton(
+                onClick = onDeleteForMe,
+                shapes = IconButtonDefaults.shapes(),
+            ) {
                 Icon(
                     imageVector = Icons.Outlined.DeleteOutline,
                     contentDescription = "Delete selected messages for me"
@@ -92,7 +123,10 @@ fun MessageSelectionTopBar(
                 exit = fadeOut(animationSpec = InChatMotion.effects(110)) +
                     shrinkHorizontally(animationSpec = InChatMotion.contentSpring())
             ) {
-                IconButton(onClick = onDeleteForEveryone) {
+                IconButton(
+                    onClick = onDeleteForEveryone,
+                    shapes = IconButtonDefaults.shapes(),
+                ) {
                     Icon(
                         imageVector = Icons.Outlined.DeleteForever,
                         contentDescription = "Delete selected messages for everyone"
@@ -101,7 +135,11 @@ fun MessageSelectionTopBar(
             }
         },
         colors = TopAppBarDefaults.topAppBarColors(
-            containerColor = MaterialTheme.colorScheme.background
+            containerColor = containerColor,
+            scrolledContainerColor = containerColor,
+            navigationIconContentColor = contentColor,
+            titleContentColor = contentColor,
+            actionIconContentColor = contentColor,
         )
     )
 }

@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.compose)
@@ -21,6 +23,34 @@ tasks.matching { it.name.matches(Regex("merge.*JniLibFolders")) }.configureEach 
     dependsOn("cargoBuild")
 }
 
+val localProperties = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) {
+        file.inputStream().use { stream -> load(stream) }
+    }
+}
+val turnUsername: String = localProperties.getProperty("inchat.turn.username", "")
+val turnCredential: String = localProperties.getProperty("inchat.turn.credential", "")
+
+val releaseStoreFilePath: String? =
+    localProperties.getProperty("inchat.storeFile")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("INCHAT_STORE_FILE")?.takeIf { it.isNotBlank() }
+val releaseStorePassword: String? =
+    localProperties.getProperty("inchat.storePassword")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("INCHAT_STORE_PASSWORD")?.takeIf { it.isNotBlank() }
+val releaseKeyAlias: String? =
+    localProperties.getProperty("inchat.keyAlias")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("INCHAT_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+val releaseKeyPassword: String? =
+    localProperties.getProperty("inchat.keyPassword")?.takeIf { it.isNotBlank() }
+        ?: System.getenv("INCHAT_KEY_PASSWORD")?.takeIf { it.isNotBlank() }
+val releaseStoreFile = releaseStoreFilePath?.let { file(it) }
+val hasReleaseSigning = releaseStoreFile != null &&
+    releaseStoreFile.exists() &&
+    releaseStorePassword != null &&
+    releaseKeyAlias != null &&
+    releaseKeyPassword != null
+
 android {
     namespace = "com.example.inchat"
     compileSdk = 37
@@ -35,11 +65,34 @@ android {
 
         testInstrumentationRunner =
             "androidx.test.runner.AndroidJUnitRunner"
+
+        buildConfigField(
+            "String",
+            "TURN_USERNAME",
+            "\"${turnUsername.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+        )
+        buildConfigField(
+            "String",
+            "TURN_CREDENTIAL",
+            "\"${turnCredential.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+        )
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                storeFile = releaseStoreFile
+                storePassword = releaseStorePassword
+                keyAlias = releaseKeyAlias
+                keyPassword = releaseKeyPassword
+            }
+        }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
 
             proguardFiles(
                 getDefaultProguardFile(
@@ -47,6 +100,21 @@ android {
                 ),
                 "proguard-rules.pro"
             )
+            if (turnUsername.isBlank() || turnCredential.isBlank()) {
+                logger.warn(
+                    "InChat TURN credentials (inchat.turn.username / inchat.turn.credential) are missing in local.properties; " +
+                        "WebRTC calls behind strict NATs may fail to connect."
+                )
+            }
+            signingConfig = if (hasReleaseSigning) {
+                signingConfigs.getByName("release")
+            } else {
+                logger.warn(
+                    "InChat release signing is not configured in local.properties or env vars; " +
+                        "falling back to the debug keystore for local builds."
+                )
+                signingConfigs.getByName("debug")
+            }
         }
     }
 
@@ -60,7 +128,12 @@ android {
 
     buildFeatures {
         compose = true
+        buildConfig = true
     }
+}
+
+base {
+    archivesName.set("InChat-v${android.defaultConfig.versionName}")
 }
 
 kotlin {
@@ -101,8 +174,7 @@ dependencies {
         libs.androidx.compose.material3
     )
 
-    // Google Sans Flex downloadable variable font support for Jetpack Compose.
-    implementation("androidx.compose.ui:ui-text-google-fonts")
+    // Google Sans Flex is bundled locally in res/font/google_sans_flex.ttf (no downloadable font dep needed).
 
     implementation(
         libs.androidx.compose.ui
@@ -131,7 +203,7 @@ dependencies {
 
     // MVVM & ViewModel Compose
     implementation(
-        "androidx.lifecycle:lifecycle-viewmodel-compose:2.8.0"
+        "androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0"
     )
 
     // Jetpack DataStore Preferences
@@ -169,6 +241,16 @@ dependencies {
         "com.google.android.libraries.identity.googleid:googleid:1.1.1"
     )
 
+    // Google Play Services Auth for Google Drive appDataFolder authorization
+    implementation(
+        "com.google.android.gms:play-services-auth:21.3.0"
+    )
+
+    // Biometric & device credential authentication for Chat Lock
+    implementation(
+        "androidx.biometric:biometric:1.1.0"
+    )
+
     // Firebase Realtime Database
     implementation(
         "com.google.firebase:firebase-database"
@@ -179,10 +261,24 @@ dependencies {
         "com.google.firebase:firebase-messaging"
     )
 
-    // Image loading
+    // Image loading (including animated GIFs)
     implementation(
         "io.coil-kt:coil-compose:2.7.0"
     )
+    implementation(
+        "io.coil-kt:coil-gif:2.7.0"
+    )
+
+    // 1-to-1 Peer-to-peer WebRTC audio calling
+    implementation("io.getstream:stream-webrtc-android:1.3.10")
+
+    // In-app CameraX preview & snap/video capture
+    val cameraXVersion = "1.4.2"
+    implementation("androidx.camera:camera-core:$cameraXVersion")
+    implementation("androidx.camera:camera-camera2:$cameraXVersion")
+    implementation("androidx.camera:camera-lifecycle:$cameraXVersion")
+    implementation("androidx.camera:camera-video:$cameraXVersion")
+    implementation("androidx.camera:camera-view:$cameraXVersion")
 
     // Testing dependencies
     testImplementation(

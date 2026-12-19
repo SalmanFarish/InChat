@@ -143,6 +143,16 @@ interface OlmDeliveryQueueDao {
     ): Flow<List<String>>
 
     @Query(
+        "SELECT COUNT(*) FROM olm_device_deliveries " +
+            "WHERE ownerUserId = :ownerUserId AND senderDeviceId = :senderDeviceId " +
+            "AND groupId IS NOT NULL AND status IN ('UPLOADED', 'ACKNOWLEDGED')"
+    )
+    fun observeGroupUploadedCount(
+        ownerUserId: String,
+        senderDeviceId: String,
+    ): Flow<Int>
+
+    @Query(
         """
         SELECT * FROM olm_device_deliveries
         WHERE ownerUserId = :ownerUserId

@@ -530,6 +530,42 @@ class CloudflareNotificationRepository {
         ).map { Unit }
     }
 
+    suspend fun notifyDirectE2eeMessage(
+        chatId: String,
+        messageId: String
+    ): Result<Unit> {
+        if (chatId.isBlank() || messageId.isBlank()) {
+            return Result.failure(IllegalArgumentException("Invalid notification reference."))
+        }
+        if (!CloudflareWorkerConfig.isConfigured) {
+            return Result.success(Unit)
+        }
+        return postWithRetry(
+            path = "/events/direct-e2ee-notify",
+            body = JSONObject()
+                .put("chatId", chatId)
+                .put("messageId", messageId)
+        ).map { Unit }
+    }
+
+    suspend fun notifyDirectE2eeMessageDeleted(
+        chatId: String,
+        messageId: String
+    ): Result<Unit> {
+        if (chatId.isBlank() || messageId.isBlank()) {
+            return Result.failure(IllegalArgumentException("Invalid deletion notification reference."))
+        }
+        if (!CloudflareWorkerConfig.isConfigured) {
+            return Result.success(Unit)
+        }
+        return postWithRetry(
+            path = "/events/direct-e2ee-delete",
+            body = JSONObject()
+                .put("chatId", chatId)
+                .put("messageId", messageId)
+        ).map { Unit }
+    }
+
     /**
      * Reconcile this signed-in device's FCM token with every group the
      * current account still belongs to. FCM topic membership is not carried
@@ -630,6 +666,23 @@ class CloudflareNotificationRepository {
             statusCode == 408 ||
             statusCode == 429 ||
             statusCode >= 500
+    }
+
+    private suspend fun postWithRetry(
+        path: String,
+        body: JSONObject,
+    ): Result<JSONObject> {
+        var lastFailure: Throwable? = null
+        for (waitMs in longArrayOf(0L, 1_000L)) {
+            if (waitMs > 0L) delay(waitMs)
+            val attempt = post(path = path, body = body)
+            if (attempt.isSuccess) return attempt
+            val failure = attempt.exceptionOrNull()
+                ?: IllegalStateException("Cloudflare notification request failed.")
+            lastFailure = failure
+            if (!isRetryableNotificationFailure(failure)) return Result.failure(failure)
+        }
+        return Result.failure(lastFailure ?: IllegalStateException("Cloudflare notification request failed."))
     }
 
     private suspend fun post(

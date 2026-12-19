@@ -203,6 +203,7 @@ fn existing_outbound_group_session_metadata(
     ))
 }
 
+#[allow(dead_code)]
 fn existing_outbound_group_session_id(
     state: &DeviceCryptoState,
     group_id: &str,
@@ -1596,6 +1597,7 @@ fn decode_device_crypto_state(
     result
 }
 
+#[allow(dead_code)]
 fn decode_device_account_state(blob: Vec<u8>, device_id: &str) -> Result<Account, &'static str> {
     Ok(decode_device_crypto_state(blob, device_id)?.account)
 }

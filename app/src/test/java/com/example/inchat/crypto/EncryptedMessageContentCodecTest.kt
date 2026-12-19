@@ -2,6 +2,8 @@ package com.example.inchat.crypto
 
 import com.example.inchat.data.model.ReplyTo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class EncryptedMessageContentCodecTest {
@@ -17,6 +19,7 @@ class EncryptedMessageContentCodecTest {
         val decoded = EncryptedMessageContentCodec.decode(encoded)
         assertEquals("My response", decoded.text)
         assertEquals(reply, decoded.replyTo)
+        assertNull(decoded.media)
     }
 
     @Test
@@ -34,6 +37,46 @@ class EncryptedMessageContentCodecTest {
     fun preservesLegacyPlainTextBodies() {
         val decoded = EncryptedMessageContentCodec.decode("hello")
         assertEquals("hello", decoded.text)
-        assertEquals(null, decoded.replyTo)
+        assertNull(decoded.replyTo)
+        assertNull(decoded.media)
+    }
+
+    @Test
+    fun roundTripsEncryptedMediaEnvelopeInsideEncryptedBody() {
+        val envelope = EncryptedMediaEnvelope(
+            kind = "photo",
+            mediaId = "0123456789abcdef0123456789abcdef",
+            mediaKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            nonce = "BBBBBBBBBBBBBBBB",
+            ciphertextHash = "c".repeat(64),
+            mimeType = "image/webp",
+            sizeBytes = 245_760L,
+            width = 1080,
+            height = 1440,
+        )
+        val encoded = EncryptedMessageContentCodec.encodeMedia(
+            media = envelope,
+            caption = "Look at this",
+        )
+        val decoded = EncryptedMessageContentCodec.decode(encoded)
+        assertEquals("Look at this", decoded.text)
+        assertEquals(envelope, decoded.media)
+        assertNull(decoded.replyTo)
+    }
+
+    @Test
+    fun rejectsGenericFileMimeTypesInMediaEnvelope() {
+        val invalid = EncryptedMediaEnvelope(
+            kind = "photo",
+            mediaId = "0123456789abcdef0123456789abcdef",
+            mediaKey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            nonce = "BBBBBBBBBBBBBBBB",
+            ciphertextHash = "c".repeat(64),
+            mimeType = "application/pdf",
+            sizeBytes = 1024L,
+        )
+        assertThrows(IllegalArgumentException::class.java) {
+            EncryptedMessageContentCodec.encodeMedia(media = invalid)
+        }
     }
 }

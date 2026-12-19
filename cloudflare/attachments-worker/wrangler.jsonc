@@ -44,19 +44,61 @@
         "limit": 30,
         "period": 60
       }
+    },
+    {
+      "name": "MEDIA_UPLOAD_UID_LIMITER",
+      "namespace_id": "27112031",
+      "simple": {
+        "limit": 15,
+        "period": 60
+      }
+    },
+    {
+      "name": "CALL_NOTIFY_UID_LIMITER",
+      "namespace_id": "27112034",
+      "simple": {
+        "limit": 10,
+        "period": 60
+      }
+    },
+    {
+      "name": "EVENT_NOTIFY_UID_LIMITER",
+      "namespace_id": "27112035",
+      "simple": {
+        "limit": 60,
+        "period": 60
+      }
+    },
+    {
+      "name": "GROUP_MUTATION_UID_LIMITER",
+      "namespace_id": "27112036",
+      "simple": {
+        "limit": 20,
+        "period": 60
+      }
     }
   ],
   "vars": {
     "FIREBASE_CLIENT_EMAIL": "firebase-adminsdk-fbsvc@inchat-24b8b.iam.gserviceaccount.com",
     "FIREBASE_DATABASE_URL": "https://inchat-24b8b-default-rtdb.firebaseio.com",
     "FIREBASE_PROJECT_ID": "inchat-24b8b",
-    "OLM_MAILBOX_RETENTION_MS": "604800000"
+    "OLM_MAILBOX_RETENTION_MS": "604800000",
+    "PASSKEY_ANDROID_SHA256_LIST": "56:87:A9:79:2D:8F:7C:57:FE:00:74:84:D3:DB:94:FD:A3:96:2D:DE:63:1B:07:E5:86:3B:AA:F3:27:4F:10:AD,B8:C5:13:8A:C5:D7:48:22:C6:BC:50:09:D4:FA:0E:A8:98:7D:81:59:18:57:30:75:A2:3E:4C:9E:4B:A4:8B:21"
+  },
+  "triggers": {
+    "crons": [
+      "0 */6 * * *"
+    ]
   },
   "durable_objects": {
     "bindings": [
       {
         "name": "OLM_MAILBOX",
         "class_name": "OlmDeviceMailboxDurableObject"
+      },
+      {
+        "name": "MEDIA_STORE",
+        "class_name": "MediaStorageDurableObject"
       }
     ]
   },
@@ -65,6 +107,12 @@
       "tag": "v1",
       "new_sqlite_classes": [
         "OlmDeviceMailboxDurableObject"
+      ]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": [
+        "MediaStorageDurableObject"
       ]
     }
   ]

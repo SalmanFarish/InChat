@@ -1,35 +1,53 @@
 package com.example.inchat.ui.chat
 
+import android.content.Context
+import android.net.Uri
 import android.util.Log
+import com.example.inchat.data.media.EncryptedMediaCache
+import com.example.inchat.data.media.EncryptedMediaSender
+import com.example.inchat.data.media.OptimisticMediaOutbox
+import java.io.File
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.inchat.InChatApplication
 import com.example.inchat.crypto.DecryptedGroupMessage
+import com.example.inchat.crypto.DeviceIdentityRepository
+import com.example.inchat.crypto.DeviceKeyDirectoryRepository
 import com.example.inchat.crypto.EncryptedMessageContentCodec
 import com.example.inchat.crypto.EncryptedGroupMessageRepository
 import com.example.inchat.crypto.MegolmGroupMessageSendCoordinatorFactory
 import com.example.inchat.crypto.MegolmPendingGroupIntentRetryLock
 import com.example.inchat.crypto.MegolmGroupMessageSendOutcome
 import com.example.inchat.crypto.PendingGroupMessageIntent
+import com.example.inchat.crypto.SimpleE2eeKeyManager
 import com.example.inchat.crypto.TrustedDeviceRepository
+import com.example.inchat.data.local.CachedConversationEntity
 import com.example.inchat.data.local.LocalChatDatabase
 import com.example.inchat.data.model.Group
 import com.example.inchat.data.model.Message
 import com.example.inchat.data.model.ReplyTo
 import com.example.inchat.data.repository.ChatRepository
+import com.example.inchat.data.repository.CloudflareAttachmentRepository
 import com.example.inchat.data.repository.CloudflareNotificationRepository
+import com.example.inchat.data.repository.DirectE2eeMessageService
+import com.example.inchat.data.repository.FirebaseServerClock
 import com.example.inchat.data.repository.GroupChatRepository
+import com.example.inchat.data.repository.UserRepository
+import com.example.inchat.ui.profile.ProfilePhotoCache
 import com.example.inchat.data.worker.EncryptedOlmDeviceWorkScheduler
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
 import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.ValueEventListener
 import com.google.firebase.auth.FirebaseAuth
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.sync.Mutex
@@ -38,17 +56,159 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.ConcurrentHashMap
 
 class GroupChatViewModel : ViewModel() {
+
+    companion object {
+        private val groupCache = ConcurrentHashMap<String, Group>()
+        private val cachedConversationCache = ConcurrentHashMap<String, CachedConversationEntity>()
+        private val timelineCache = ConcurrentHashMap<String, List<Message>>()
+        private val encryptedTimelineCache = ConcurrentHashMap<String, List<DecryptedGroupMessage>>()
+        private val ownReadCursorCache = ConcurrentHashMap<String, Long>()
+
+        fun clearTimelineCacheForUser(uid: String) {
+            if (uid.isBlank()) return
+            val prefix = "$uid:"
+            groupCache.keys.removeIf { it.startsWith(prefix) }
+            cachedConversationCache.keys.removeIf { it.startsWith(prefix) }
+            timelineCache.keys.removeIf { it.startsWith(prefix) }
+            encryptedTimelineCache.keys.removeIf { it.startsWith(prefix) }
+            ownReadCursorCache.keys.removeIf { it.startsWith(prefix) }
+        }
+
+        fun invalidateTimelineCache(ownerUserId: String, groupId: String) {
+            if (ownerUserId.isBlank() || groupId.isBlank()) return
+            val key = "$ownerUserId:$groupId"
+            timelineCache.remove(key)
+            encryptedTimelineCache.remove(key)
+        }
+
+        suspend fun refreshTimelineCache(
+            currentUserId: String,
+            groupId: String,
+        ) = withContext(Dispatchers.IO) {
+            if (currentUserId.isBlank() || groupId.isBlank()) return@withContext
+            val cacheKey = "$currentUserId:$groupId"
+            runCatching {
+                val chatRepo = ChatRepository()
+                val localMessages = chatRepo.getLocalMessagesFlow(groupId).first()
+                timelineCache[cacheKey] = localMessages
+                val db = LocalChatDatabase.getInstance(InChatApplication.instance)
+                val repo = EncryptedGroupMessageRepository(db.encryptedGroupMessageDao())
+                val decrypted = runCatching {
+                    repo.observeMessages(currentUserId, groupId).first()
+                }.getOrDefault(emptyList())
+                encryptedTimelineCache[cacheKey] = decrypted
+            }
+        }
+
+        suspend fun prewarmGroup(
+            currentUserId: String,
+            groupId: String,
+        ) = withContext(Dispatchers.IO) {
+            if (currentUserId.isBlank() || groupId.isBlank()) return@withContext
+            val cacheKey = "$currentUserId:$groupId"
+            val appContext = InChatApplication.instance
+            runCatching {
+                DisappearingMessagesStore.getTimer(appContext, currentUserId, groupId)
+                ChatMuteStore.loadForUser(appContext, currentUserId)
+                StarredMessagesStore.loadForChat(appContext, currentUserId, groupId)
+            }
+            if (
+                timelineCache.containsKey(cacheKey) &&
+                encryptedTimelineCache.containsKey(cacheKey) &&
+                groupCache.containsKey(cacheKey)
+            ) {
+                return@withContext
+            }
+            runCatching {
+                coroutineScope {
+                    val chatRepo = ChatRepository()
+                    val groupRepo = GroupChatRepository()
+                    val userRepo = UserRepository()
+
+                    val legacyJob = async {
+                        if (!timelineCache.containsKey(cacheKey)) {
+                            val localMessages = chatRepo.getLocalMessagesFlow(groupId).first()
+                            if (localMessages.isNotEmpty()) {
+                                timelineCache.putIfAbsent(cacheKey, localMessages)
+                            }
+                        }
+                    }
+
+                    val groupJob = async {
+                        val resolvedGroup = groupCache[cacheKey]
+                            ?: groupRepo.getCachedGroup(groupId)?.also {
+                                groupCache.putIfAbsent(cacheKey, it)
+                            }
+                            ?: groupRepo.observeGroup(groupId).first()?.also {
+                                groupCache.putIfAbsent(cacheKey, it)
+                            }
+                        if (resolvedGroup != null) {
+                            val memberIds = resolvedGroup.members.keys
+                                .filter { it.isNotBlank() && it != currentUserId }
+                                .take(12)
+                            val photoKeys = memberIds + GroupChatRepository.groupPhotoCacheKey(groupId)
+                            val photoJob = async { ProfilePhotoCache.prewarmCacheForIds(photoKeys) }
+                            val memberJobs = memberIds.map { memberId ->
+                                async { runCatching { userRepo.getUserByIdFast(memberId) } }
+                            }
+                            photoJob.await()
+                            memberJobs.awaitAll()
+                        }
+                        resolvedGroup
+                    }
+
+                    val membershipJob = async {
+                        runCatching { groupRepo.getGroupCryptoMembershipSnapshot(groupId) }
+                    }
+
+                    val encryptedJob = async {
+                        if (!encryptedTimelineCache.containsKey(cacheKey)) {
+                            val db = LocalChatDatabase.getInstance(InChatApplication.instance)
+                            val repo = EncryptedGroupMessageRepository(db.encryptedGroupMessageDao())
+                            val decrypted = runCatching {
+                                repo.observeMessages(currentUserId, groupId).first()
+                            }.getOrDefault(emptyList())
+                            if (decrypted.isNotEmpty()) {
+                                encryptedTimelineCache.putIfAbsent(cacheKey, decrypted)
+                            }
+                        }
+                    }
+
+                    val cachedConvJob = async {
+                        if (!cachedConversationCache.containsKey(cacheKey)) {
+                            val db = LocalChatDatabase.getInstance(InChatApplication.instance)
+                            runCatching {
+                                db.cachedConversationDao().getCachedConversation(currentUserId, groupId)
+                            }.getOrNull()?.let {
+                                cachedConversationCache.putIfAbsent(cacheKey, it)
+                            }
+                        }
+                    }
+
+                    legacyJob.await()
+                    membershipJob.await()
+                    encryptedJob.await()
+                    cachedConvJob.await()
+                    groupJob.await()
+                }
+            }
+        }
+    }
 
     private val groupRepository = GroupChatRepository()
     private val chatRepository = ChatRepository()
@@ -69,10 +229,28 @@ class GroupChatViewModel : ViewModel() {
     private val _group = MutableStateFlow<Group?>(null)
     val group: StateFlow<Group?> = _group.asStateFlow()
 
+    private val _cachedConversation = MutableStateFlow<CachedConversationEntity?>(null)
+    val cachedConversation: StateFlow<CachedConversationEntity?> = _cachedConversation.asStateFlow()
+
+    private var listeningGroupId = ""
+
     private val _messages =
         MutableStateFlow<List<Message>>(emptyList())
-    val messages: StateFlow<List<Message>> =
-        _messages.asStateFlow()
+    private val _pendingDeleteForMeIds = MutableStateFlow<Set<String>>(emptySet())
+    val pendingDeleteForMeIds: StateFlow<Set<String>> = _pendingDeleteForMeIds.asStateFlow()
+    private val deleteCommitScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _mergedMessages = MutableStateFlow<List<Message>>(emptyList())
+    val messages: StateFlow<List<Message>> = _mergedMessages.asStateFlow()
+
+    private fun computeMergedMessages(
+        groupId: String = listeningGroupId,
+        timeline: List<Message> = _messages.value,
+        hiddenIds: Set<String> = _pendingDeleteForMeIds.value,
+    ): List<Message> {
+        val merged = OptimisticMediaOutbox.mergeWith(groupId, timeline)
+        return if (hiddenIds.isEmpty()) merged else merged.filterNot { it.id in hiddenIds }
+    }
 
     // Kept separate from legacy Message rows so encrypted content can never
     // accidentally enter Firebase edit/delete/reaction or retry operations.
@@ -124,18 +302,47 @@ class GroupChatViewModel : ViewModel() {
     private val pendingOutgoingIntentMutex = MegolmPendingGroupIntentRetryLock.mutex
     private val pendingOutgoingIntentPersistenceMutex = Mutex()
     private var groupJob: Job? = null
+    private var rtdbGroupSyncJob: Job? = null
+    private var groupDeliveredJob: Job? = null
     private var messagesJob: Job? = null
     private var encryptedMessagesJob: Job? = null
     private val groupReadJobs = mutableMapOf<String, Job>()
+    private val groupTypingJobs = mutableMapOf<String, Job>()
     private val _groupReadTimestamps =
         MutableStateFlow<Map<String, Long>>(emptyMap())
     val groupReadTimestamps: StateFlow<Map<String, Long>> =
         _groupReadTimestamps.asStateFlow()
-    private var listeningGroupId = ""
+    private val _groupDeliveredTimestamps =
+        MutableStateFlow<Map<String, Long>>(emptyMap())
+    val groupDeliveredTimestamps: StateFlow<Map<String, Long>> =
+        _groupDeliveredTimestamps.asStateFlow()
+    private val _typingMemberIds = MutableStateFlow<Set<String>>(emptySet())
+    val typingMemberIds: StateFlow<Set<String>> = _typingMemberIds.asStateFlow()
+    private val _typingIndicatorEnabled = MutableStateFlow(true)
+    private var typingPreferenceJob: Job? = null
+    private val _readReceiptsEnabled = MutableStateFlow(true)
+    val readReceiptsEnabled: StateFlow<Boolean> = _readReceiptsEnabled.asStateFlow()
+    private var readReceiptPreferenceJob: Job? = null
+    private var typingResetJob: Job? = null
+    private var activeTypingUserId = ""
+    private val _newMessagesAfterTimestamp = MutableStateFlow<Long?>(null)
+    val newMessagesAfterTimestamp: StateFlow<Long?> =
+        _newMessagesAfterTimestamp.asStateFlow()
+    private val _readCursorInitialized = MutableStateFlow(false)
+    val readCursorInitialized: StateFlow<Boolean> =
+        _readCursorInitialized.asStateFlow()
+    private var readCursorJob: Job? = null
     private var listeningUserId = ""
 
     init {
         startConnectionListener()
+        viewModelScope.launch {
+            combine(_messages, OptimisticMediaOutbox.entries, _pendingDeleteForMeIds) { timeline, _, hiddenIds ->
+                computeMergedMessages(listeningGroupId, timeline, hiddenIds)
+            }.collect { merged ->
+                _mergedMessages.value = merged
+            }
+        }
     }
 
     private fun startConnectionListener() {
@@ -201,15 +408,45 @@ class GroupChatViewModel : ViewModel() {
         // Group IDs are not account-scoped. Restart listeners when the
         // authenticated owner changes even if the same group remains open.
         if (listeningGroupId == groupId && listeningUserId == currentUserId) {
+            // A retained ViewModel can outlive the screen. Refresh the read
+            // boundary on every screen entry before the UI marks the group read.
+            captureGroupReadCursor(groupId, currentUserId)
+            viewModelScope.launch {
+                groupRepository.markGroupRead(
+                    currentUserId = currentUserId,
+                    groupId = groupId,
+                    timestamp = 0L,
+                    sendReadReceipt = _readReceiptsEnabled.value,
+                )
+            }
             return
         }
 
+        if (activeTypingUserId.isNotBlank() && listeningGroupId.isNotBlank()) {
+            clearTypingState(activeTypingUserId, listeningGroupId)
+        }
         listeningGroupId = groupId
         listeningUserId = currentUserId
+        _readReceiptsEnabled.value =
+            UserRepository().getCachedUser(currentUserId)?.readReceiptsVisible ?: true
+        captureGroupReadCursor(groupId, currentUserId)
+        viewModelScope.launch {
+            groupRepository.markGroupRead(
+                currentUserId = currentUserId,
+                groupId = groupId,
+                timestamp = 0L,
+                sendReadReceipt = _readReceiptsEnabled.value,
+            )
+        }
         hasRequestedOlderMessages = false
         _hasOlderMessages.value = false
         _isLoadingOlderMessages.value = false
         groupJob?.cancel()
+        rtdbGroupSyncJob?.cancel()
+        rtdbGroupSyncJob = null
+        groupDeliveredJob?.cancel()
+        groupDeliveredJob = null
+        _groupDeliveredTimestamps.value = emptyMap()
         messagesJob?.cancel()
         encryptedMessagesJob?.cancel()
         _encryptedMessages.value = emptyList()
@@ -220,22 +457,98 @@ class GroupChatViewModel : ViewModel() {
         pendingIntentRetryJob = null
         _pendingEncryptedMessages.value = emptyList()
         _pendingMessageIds.value = emptySet()
+        _pendingDeleteForMeIds.value = emptySet()
         groupReadJobs.values.forEach { it.cancel() }
         groupReadJobs.clear()
         _groupReadTimestamps.value = emptyMap()
+        groupTypingJobs.values.forEach { it.cancel() }
+        groupTypingJobs.clear()
+        _typingMemberIds.value = emptySet()
+        typingPreferenceJob?.cancel()
+        _typingIndicatorEnabled.value = true
+        readReceiptPreferenceJob?.cancel()
 
-        _group.value = null
+        readReceiptPreferenceJob = viewModelScope.launch {
+            val prefRef = database.getReference("users")
+                .child(currentUserId)
+                .child("readReceiptsVisible")
+            val listener = object : ValueEventListener {
+                override fun onDataChange(snapshot: DataSnapshot) {
+                    _readReceiptsEnabled.value = snapshot.getValue(Boolean::class.java) ?: true
+                }
+
+                override fun onCancelled(error: DatabaseError) = Unit
+            }
+            prefRef.addValueEventListener(listener)
+            try {
+                awaitCancellation()
+            } finally {
+                prefRef.removeEventListener(listener)
+            }
+        }
+
+        typingPreferenceJob = viewModelScope.launch {
+            val prefRef = database.getReference("users")
+                .child(currentUserId)
+                .child("typingIndicatorVisible")
+            val listener = object : ValueEventListener {
+                override fun onDataChange(snapshot: DataSnapshot) {
+                    val enabled = snapshot.getValue(Boolean::class.java) ?: true
+                    _typingIndicatorEnabled.value = enabled
+                    if (!enabled && listeningGroupId == groupId) {
+                        clearTypingState(currentUserId, groupId)
+                    }
+                }
+
+                override fun onCancelled(error: DatabaseError) = Unit
+            }
+            prefRef.addValueEventListener(listener)
+            try {
+                awaitCancellation()
+            } finally {
+                prefRef.removeEventListener(listener)
+            }
+        }
+
+        val cacheKey = "$currentUserId:$groupId"
+        val cachedGroup = groupCache[cacheKey] ?: groupRepository.getCachedGroup(groupId)?.also {
+            groupCache.putIfAbsent(cacheKey, it)
+        }
+        _group.value = cachedGroup
+        val cachedConvSync = cachedConversationCache[cacheKey]
+        _cachedConversation.value = cachedConvSync
+        if (cachedConvSync == null) {
+            viewModelScope.launch(Dispatchers.IO) {
+                val cachedConv = runCatching {
+                    localDatabase.cachedConversationDao().getCachedConversation(currentUserId, groupId)
+                }.getOrNull()
+                if (cachedConv != null) {
+                    cachedConversationCache[cacheKey] = cachedConv
+                    if (listeningGroupId == groupId && listeningUserId == currentUserId) {
+                        _cachedConversation.value = cachedConv
+                    }
+                }
+            }
+        }
 
         // Group sends now use the ciphertext-only Olm outbox. Do not
         // restore or reconcile legacy plaintext pending rows here: that retry
         // path writes to chats/{groupId}/messages and would bypass Megolm.
         _pendingMessageIds.value = emptySet()
 
-        // Reuse the last known message snapshot immediately while the
+        // Reuse the last known group & message snapshot immediately while the
         // realtime group/message listeners reconnect.
-        val cachedMessages = chatRepository.getCachedMessages(groupId)
+        val cachedTimeline = timelineCache[cacheKey]
+        val cachedMessages = cachedTimeline ?: chatRepository.getCachedMessages(groupId)
+        val cachedEncrypted = encryptedTimelineCache[cacheKey]
+        var legacyTimelineReady = cachedTimeline != null
+        var encryptedTimelineReady = cachedEncrypted != null
         _messages.value = cachedMessages ?: emptyList()
-        _messagesLoaded.value = cachedMessages != null
+        _encryptedMessages.value = cachedEncrypted ?: emptyList()
+        _mergedMessages.value = computeMergedMessages(groupId = groupId, timeline = _messages.value)
+        _messagesLoaded.value = (legacyTimelineReady && encryptedTimelineReady) ||
+            !cachedMessages.isNullOrEmpty() ||
+            !cachedEncrypted.isNullOrEmpty()
         _hasOlderMessages.value = false
 
         groupJob = viewModelScope.launch {
@@ -247,8 +560,65 @@ class GroupChatViewModel : ViewModel() {
                             return@collect
                         }
                         _group.value = group
+                        if (group != null) {
+                            groupCache[cacheKey] = group
+                        }
 
                         if (group != null) {
+                            val prewarmMemberIds = group.members.keys.toList()
+                            if (rtdbGroupSyncJob == null) {
+                                rtdbGroupSyncJob = viewModelScope.launch {
+                                    DirectE2eeMessageService
+                                        .observeAndSyncGroupMessages(
+                                            groupId = groupId,
+                                            currentUserId = currentUserId,
+                                            memberUids = prewarmMemberIds,
+                                        )
+                                        .collect { }
+                                }
+                            }
+                            if (groupDeliveredJob == null) {
+                                groupDeliveredJob = viewModelScope.launch {
+                                    val deliveredRef = database.getReference("chats")
+                                        .child(groupId)
+                                        .child("deliveredBy")
+                                    val listener = object : ValueEventListener {
+                                        override fun onDataChange(snapshot: DataSnapshot) {
+                                            if (listeningGroupId != groupId || listeningUserId != currentUserId) return
+                                            val map = mutableMapOf<String, Long>()
+                                            for (child in snapshot.children) {
+                                                val uid = child.key ?: continue
+                                                if (uid != currentUserId) {
+                                                    val ts = child.getValue(Long::class.java) ?: 0L
+                                                    if (ts > 0L) map[uid] = ts
+                                                }
+                                            }
+                                            _groupDeliveredTimestamps.value = map
+                                        }
+
+                                        override fun onCancelled(error: DatabaseError) = Unit
+                                    }
+                                    deliveredRef.addValueEventListener(listener)
+                                    try {
+                                        awaitCancellation()
+                                    } finally {
+                                        deliveredRef.removeEventListener(listener)
+                                    }
+                                }
+                            }
+                            viewModelScope.launch(Dispatchers.IO) {
+                                val directory = DeviceKeyDirectoryRepository()
+                                val permits = Semaphore(6)
+                                coroutineScope {
+                                    prewarmMemberIds.map { memberId ->
+                                        async {
+                                            permits.withPermit {
+                                                runCatching { directory.getUserDevices(memberId) }
+                                            }
+                                        }
+                                    }.awaitAll()
+                                }
+                            }
                             val memberIds =
                                 group.members.keys
                                     .filter { it != currentUserId }
@@ -295,12 +665,57 @@ class GroupChatViewModel : ViewModel() {
                                         }
                                     }
                             }
+
+                            groupTypingJobs.keys
+                                .filter { it !in memberIds }
+                                .forEach { memberId ->
+                                    groupTypingJobs.remove(memberId)?.cancel()
+                                    _typingMemberIds.value = _typingMemberIds.value - memberId
+                                }
+
+                            memberIds.forEach { memberId ->
+                                if (groupTypingJobs.containsKey(memberId)) {
+                                    return@forEach
+                                }
+                                groupTypingJobs[memberId] = viewModelScope.launch {
+                                    val typingRef = database.getReference("typing")
+                                        .child(group.chatId)
+                                        .child(memberId)
+                                    val listener = object : ValueEventListener {
+                                        override fun onDataChange(snapshot: DataSnapshot) {
+                                            if (listeningGroupId != groupId || listeningUserId != currentUserId) return
+                                            val typing = snapshot.getValue(Boolean::class.java) == true
+                                            _typingMemberIds.value = if (typing) {
+                                                _typingMemberIds.value + memberId
+                                            } else {
+                                                _typingMemberIds.value - memberId
+                                            }
+                                        }
+
+                                        override fun onCancelled(error: DatabaseError) {
+                                            if (listeningGroupId == groupId && listeningUserId == currentUserId) {
+                                                _typingMemberIds.value = _typingMemberIds.value - memberId
+                                            }
+                                        }
+                                    }
+                                    typingRef.addValueEventListener(listener)
+                                    try {
+                                        awaitCancellation()
+                                    } finally {
+                                        typingRef.removeEventListener(listener)
+                                    }
+                                }
+                            }
                         }
 
                         if (
                             group == null ||
                             currentUserId !in group.members.keys
                         ) {
+                            groupTypingJobs.values.forEach { it.cancel() }
+                            groupTypingJobs.clear()
+                            _typingMemberIds.value = emptySet()
+                            clearTypingState(currentUserId, groupId)
                             _replyingTo.value = null
                             _editingMessage.value = null
                         }
@@ -323,31 +738,35 @@ class GroupChatViewModel : ViewModel() {
         // membership snapshot; legacy /members listeners are never consulted.
         encryptedMessagesJob = viewModelScope.launch {
             try {
-                // Recover completed sends as soon as the conversation is reopened,
-                // not only when the user happens to compose another message.
-                val recoveryMembership = groupRepository.getGroupCryptoMembershipSnapshot(groupId)
-                if (
-                    FirebaseAuth.getInstance().currentUser?.uid == currentUserId &&
-                    recoveryMembership != null &&
-                    recoveryMembership.isValid() &&
-                    recoveryMembership.groupId == groupId &&
-                    currentUserId in recoveryMembership.memberUserIds
-                ) {
-                    try {
-                        withContext(Dispatchers.IO) {
-                            encryptedGroupMessageRepository.recoverCommittedOutgoingIntents(
-                                ownerUserId = currentUserId,
-                                groupId = groupId,
+                // Recover completed sends asynchronously so they never block the
+                // initial Room timeline emission with a network membership read.
+                launch {
+                    val recoveryMembership = runCatching {
+                        groupRepository.getGroupCryptoMembershipSnapshot(groupId)
+                    }.getOrNull()
+                    if (
+                        FirebaseAuth.getInstance().currentUser?.uid == currentUserId &&
+                        recoveryMembership != null &&
+                        recoveryMembership.isValid() &&
+                        recoveryMembership.groupId == groupId &&
+                        currentUserId in recoveryMembership.memberUserIds
+                    ) {
+                        try {
+                            withContext(Dispatchers.IO) {
+                                encryptedGroupMessageRepository.recoverCommittedOutgoingIntents(
+                                    ownerUserId = currentUserId,
+                                    groupId = groupId,
+                                )
+                            }
+                        } catch (e: kotlinx.coroutines.CancellationException) {
+                            throw e
+                        } catch (recoveryError: Exception) {
+                            Log.e(
+                                "GroupChatViewModel",
+                                "Committed encrypted group messages could not be restored to the local timeline.",
+                                recoveryError,
                             )
                         }
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        throw e
-                    } catch (recoveryError: Exception) {
-                        Log.e(
-                            "GroupChatViewModel",
-                            "Committed encrypted group messages could not be restored to the local timeline.",
-                            recoveryError,
-                        )
                     }
                 }
                 encryptedGroupMessageRepository
@@ -364,6 +783,11 @@ class GroupChatViewModel : ViewModel() {
                     .collect { encrypted ->
                         if (listeningGroupId == groupId && listeningUserId == currentUserId) {
                             _encryptedMessages.value = encrypted
+                            encryptedTimelineCache[cacheKey] = encrypted
+                            encryptedTimelineReady = true
+                            if (legacyTimelineReady) {
+                                _messagesLoaded.value = true
+                            }
                         }
                     }
             } catch (e: kotlinx.coroutines.CancellationException) {
@@ -371,6 +795,10 @@ class GroupChatViewModel : ViewModel() {
             } catch (e: Exception) {
                 if (listeningGroupId == groupId && listeningUserId == currentUserId) {
                     _encryptedMessages.value = emptyList()
+                    encryptedTimelineReady = true
+                    if (legacyTimelineReady) {
+                        _messagesLoaded.value = true
+                    }
                 }
                 Log.e(
                     "GroupChatViewModel",
@@ -380,51 +808,41 @@ class GroupChatViewModel : ViewModel() {
             }
         }
 
-        // Surface the encrypted outgoing intent immediately, including while
-        // the Megolm key-distribution gate is waiting for trusted-device ACKs.
-        // This flow decrypts only on IO and never writes to the legacy chat cache.
+        // Observe Room pending IDs so clock -> single tick updates immediately.
         pendingMessagesJob = viewModelScope.launch {
             try {
-                if (FirebaseAuth.getInstance().currentUser?.uid != currentUserId) {
-                    _pendingEncryptedMessages.value = emptyList()
-                    _pendingMessageIds.value = emptySet()
-                    return@launch
-                }
-                encryptedGroupMessageRepository
-                    .observePendingOutgoingIntents(currentUserId, groupId)
-                    .collect { pending ->
-                        if (
-                            listeningGroupId == groupId &&
-                            listeningUserId == currentUserId &&
-                            FirebaseAuth.getInstance().currentUser?.uid == currentUserId
-                        ) {
-                            _pendingEncryptedMessages.value = pending
-                            _pendingMessageIds.value = pending.mapTo(mutableSetOf()) {
-                                it.messageId
-                            }
-                        }
+                chatRepository.observePendingMessageIds(groupId).collect { pendingIds ->
+                    if (listeningGroupId == groupId && listeningUserId == currentUserId) {
+                        _pendingMessageIds.value = pendingIds
                     }
+                }
             } catch (cancelled: kotlinx.coroutines.CancellationException) {
                 throw cancelled
             } catch (error: Exception) {
-                if (listeningGroupId == groupId && listeningUserId == currentUserId) {
-                    _pendingEncryptedMessages.value = emptyList()
-                    _pendingMessageIds.value = emptySet()
-                }
-                Log.e(
-                    "GroupChatViewModel",
-                    "Encrypted pending group messages could not be observed",
-                    error,
-                )
+                Log.e("GroupChatViewModel", "Pending group message IDs could not be observed", error)
             }
         }
 
-        // Durable receipt inserts wake pending outgoing messages. The initial
-        // emission also handles acknowledgements received while this chat was closed.
+        // Durable receipt inserts or uploaded group-key deliveries wake pending
+        // outgoing messages immediately without waiting for the periodic poll.
         pendingIntentRetryJob = viewModelScope.launch {
             try {
-                encryptedGroupMessageSendCoordinator
-                    .observeAcknowledgementChanges(currentUserId)
+                val localDeviceId = withContext(Dispatchers.IO) {
+                    DeviceIdentityRepository(InChatApplication.instance)
+                        .existingDeviceIdForDelivery()
+                        .orEmpty()
+                }
+                val uploadedFlow = if (localDeviceId.isNotBlank()) {
+                    localDatabase.olmDeliveryQueueDao()
+                        .observeGroupUploadedCount(currentUserId, localDeviceId)
+                } else {
+                    kotlinx.coroutines.flow.flowOf(0)
+                }
+                combine(
+                    encryptedGroupMessageSendCoordinator
+                        .observeAcknowledgementChanges(currentUserId),
+                    uploadedFlow,
+                ) { ackCount, uploadedCount -> ackCount to uploadedCount }
                     .distinctUntilChanged()
                     .collect {
                         if (listeningGroupId != groupId || listeningUserId != currentUserId ||
@@ -492,12 +910,17 @@ class GroupChatViewModel : ViewModel() {
                 chatRepository
                     .getMessagesFlow(groupId)
                     .distinctUntilChanged()
+                    .flowOn(Dispatchers.IO)
                     .collect { messageList ->
                         if (listeningGroupId != groupId || listeningUserId != currentUserId) {
                             return@collect
                         }
                         _messages.value = messageList
-                        _messagesLoaded.value = true
+                        legacyTimelineReady = true
+                        if (encryptedTimelineReady || messageList.isNotEmpty() || _encryptedMessages.value.isNotEmpty()) {
+                            _messagesLoaded.value = true
+                        }
+                        timelineCache["$currentUserId:$groupId"] = messageList
                         if (!hasRequestedOlderMessages) {
                             _hasOlderMessages.value = false
                         }
@@ -517,6 +940,12 @@ class GroupChatViewModel : ViewModel() {
             ) {
                 throw e
             } catch (e: Exception) {
+                if (listeningGroupId == groupId && listeningUserId == currentUserId) {
+                    legacyTimelineReady = true
+                    if (encryptedTimelineReady) {
+                        _messagesLoaded.value = true
+                    }
+                }
                 Log.e(
                     "GroupChatViewModel",
                     "Group message listener failed",
@@ -622,7 +1051,7 @@ class GroupChatViewModel : ViewModel() {
             message.id.isBlank() ||
             message.senderId.isBlank() ||
             message.senderNickname.isBlank() ||
-            message.text.isBlank()
+            (message.text.isBlank() && message.attachment == null)
         ) {
             return
         }
@@ -659,6 +1088,7 @@ class GroupChatViewModel : ViewModel() {
         text: String,
         currentUserId: String,
         senderNickname: String,
+        replyOverride: Message? = null,
         onQueued: () -> Unit = {},
         onResult: (Boolean, String?) -> Unit
     ) {
@@ -681,246 +1111,136 @@ class GroupChatViewModel : ViewModel() {
             onResult(false, "Could not generate message ID.")
             return
         }
-        val sentAtMillis = System.currentTimeMillis()
-        val replyTarget = _replyingTo.value?.let { message ->
+        val sentAtMillis = FirebaseServerClock.now()
+        val replyTarget = (replyOverride ?: _replyingTo.value)?.let { message ->
             ReplyTo(
                 messageId = message.id,
                 senderId = message.senderId,
-                senderNickname = message.senderNickname,
-                text = message.text,
+                senderNickname = if (message.senderId == currentUserId || message.senderNickname == "You") {
+                    senderNickname
+                } else {
+                    message.senderNickname
+                },
+                text = message.replyQuoteText(),
             )
         }
-        val encryptedContent = EncryptedMessageContentCodec.encode(
-            text = cleanText,
-            replyTo = replyTarget,
-            currentUserId = currentUserId,
-            currentUserNickname = senderNickname,
-        )
+        val memberUids = _group.value?.members?.keys?.toList().orEmpty()
 
-        // Persist the AES-GCM protected intent before membership reads, key
-        // distribution or network waits. A locally accepted message must never
-        // wait for Firebase/Cloudflare before it appears in the timeline.
         viewModelScope.launch {
-            var pendingIntentPersisted = false
-            try {
-                pendingOutgoingIntentPersistenceMutex.withLock {
-                    withContext(Dispatchers.IO) {
-                        encryptedGroupMessageRepository.savePendingOutgoingIntent(
-                            ownerUserId = currentUserId,
-                            groupId = groupId,
-                            messageId = messageId,
-                            sentAtMillis = sentAtMillis,
-                            plaintext = encryptedContent,
-                        )
+            val result = DirectE2eeMessageService.sendGroupMessage(
+                groupId = groupId,
+                messageId = messageId,
+                text = cleanText,
+                senderId = currentUserId,
+                senderNickname = senderNickname,
+                memberUids = memberUids,
+                replyTo = replyTarget,
+                sentAtMillis = sentAtMillis,
+                onQueued = {
+                    onQueued()
+                    if (replyOverride == null) {
+                        _replyingTo.value = null
                     }
-                }
-                pendingIntentPersisted = true
-                onQueued()
-                _replyingTo.value = null
-
-                // Install an immediate sender wake independently of the
-                // membership/key-preparation path. The Room intent survives
-                // process death; this wake avoids waiting for the periodic poll.
-                try {
-                    withContext(Dispatchers.IO) {
-                        EncryptedOlmDeviceWorkScheduler.scheduleImmediateRecovery(
-                            InChatApplication.instance,
-                            currentUserId,
-                        )
-                    }
-                } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                    throw cancelled
-                } catch (scheduleError: Exception) {
-                    Log.w(
-                        "GroupChatViewModel",
-                        "Could not schedule immediate recovery for the locally saved group message.",
-                        scheduleError,
-                    )
-                }
-
-                // Local persistence is outside the Megolm mutex so another
-                // message can be accepted immediately. The shared lock serializes
-                // ratchet advancement with the background sender.
-                pendingOutgoingIntentMutex.withLock {
-                    // A background sender may have completed this exact intent
-                    // after the Room commit but before this coroutine acquired
-                    // the Megolm lock.
-                    val stillPending = withContext(Dispatchers.IO) {
-                        encryptedGroupMessageRepository.isPendingOutgoingIntent(
-                            ownerUserId = currentUserId,
-                            groupId = groupId,
-                            messageId = messageId,
-                        )
-                    }
-                    if (!stillPending) {
-                        onResult(true, null)
-                        return@withLock
-                    }
-
-                    val existingMembership = groupRepository.getGroupCryptoMembershipSnapshot(groupId)
-                    val membership = if (
-                        existingMembership != null &&
-                        existingMembership.isValid() &&
-                        existingMembership.groupId == groupId
-                    ) {
-                        existingMembership
-                    } else {
-                        // Legacy groups may predate the Worker-authored E2EE snapshot.
-                        // Ask the authenticated Worker to initialize/repair it; never
-                        // synthesize membership from client-side group metadata.
-                        val initializedMembership =
-                            CloudflareNotificationRepository()
-                                .ensureGroupCryptoMembershipSnapshot(groupId)
-                                .getOrThrow()
-
-                        check(FirebaseAuth.getInstance().currentUser?.uid == currentUserId) {
-                            "The signed-in account changed during group E2EE initialization."
-                        }
-                        require(
-                            initializedMembership.isValid() &&
-                                initializedMembership.groupId == groupId &&
-                                currentUserId in initializedMembership.memberUserIds
-                        ) {
-                            "The server could not verify this account's encrypted group membership."
-                        }
-
-                        // Firebase may first emit a stale locally cached value while the
-                        // Worker's authoritative write is propagating. Wait for the exact
-                        // epoch before allowing the Megolm sender to proceed.
-                        val refreshedMembership = withTimeoutOrNull(15_000L) {
-                            groupRepository.observeGroupCryptoMembership(groupId).first { observed ->
-                                observed != null &&
-                                    observed.isValid() &&
-                                    observed.groupId == groupId &&
-                                    observed.epoch == initializedMembership.epoch &&
-                                    observed.members == initializedMembership.members
-                            }
-                        } ?: throw IllegalStateException(
-                            "The server initialized group encryption, but its membership snapshot did not become visible. Please retry."
-                        )
-                        check(FirebaseAuth.getInstance().currentUser?.uid == currentUserId) {
-                            "The signed-in account changed while waiting for group encryption to initialize."
-                        }
-                        refreshedMembership
-                    }
-
-                    if (!membership.isValid() ||
-                        membership.groupId != groupId ||
-                        currentUserId !in membership.memberUserIds
-                    ) {
-                        onResult(
-                            true,
-                            "Message is saved securely on this device. Delivery is paused until this account's group membership can be verified.",
-                        )
-                        return@withLock
-                    }
-
-                    // Repair an interrupted sender timeline echo before sending.
-                    withContext(Dispatchers.IO) {
-                        encryptedGroupMessageRepository.recoverCommittedOutgoingIntents(
-                            ownerUserId = currentUserId,
-                            groupId = groupId,
-                        )
-                    }
-
-                    // Drain only messages that precede this one in Room's stable
-                    // timestamp/ID order, so concurrently composed sends cannot
-                    // overtake an earlier local intent.
-                    retryPendingOutgoingIntents(
-                        groupId = groupId,
-                        ownerUserId = currentUserId,
-                        beforeSentAtMillis = sentAtMillis,
-                        beforeMessageId = messageId,
-                    )
-
-                    // Another recovery path may have completed this message while
-                    // older intents were being reconciled.
-                    val currentStillPending = withContext(Dispatchers.IO) {
-                        encryptedGroupMessageRepository.isPendingOutgoingIntent(
-                            ownerUserId = currentUserId,
-                            groupId = groupId,
-                            messageId = messageId,
-                        )
-                    }
-                    if (!currentStillPending) {
-                        onResult(true, null)
-                        return@withLock
-                    }
-
-                    when (
-                        val outcome = withContext(Dispatchers.IO) {
-                            encryptedGroupMessageSendCoordinator.send(
-                                groupId = groupId,
-                                messageId = messageId,
-                                plaintext = encryptedContent,
-                                sentAtMillis = sentAtMillis,
-                            )
-                        }
-                    ) {
-                        is MegolmGroupMessageSendOutcome.AwaitingMailboxAcceptance -> {
-                            onResult(
-                                true,
-                                "Message saved securely. It is waiting for encrypted group-key deliveries to reach recipient mailboxes.",
-                            )
-                        }
-
-                        is MegolmGroupMessageSendOutcome.Queued -> {
-                            val queued = outcome.result
-                            // Keep the sender's own timeline copy in the isolated
-                            // AES-GCM encrypted table; never use the legacy cache.
-                            try {
-                                withContext(Dispatchers.IO) {
-                                    encryptedGroupMessageRepository.saveOutgoingMessageAndClearPendingIntent(
-                                        DecryptedGroupMessage(
-                                            ownerUserId = currentUserId,
-                                            groupId = groupId,
-                                            messageId = queued.messageId,
-                                            membershipEpoch = queued.membershipEpoch,
-                                            senderUserId = queued.senderUserId,
-                                            senderDeviceId = queued.senderDeviceId,
-                                            megolmSessionId = queued.megolmSessionId,
-                                            messageIndex = queued.messageIndex,
-                                            sentAtMillis = queued.sentAtMillis,
-                                            text = encryptedContent,
-                                        )
-                                    )
-                                }
-                            } catch (cancelled: kotlinx.coroutines.CancellationException) {
-                                throw cancelled
-                            } catch (localCopyError: Exception) {
-                                Log.e(
-                                    "GroupChatViewModel",
-                                    "Encrypted group message is queued, but its local timeline copy could not be saved.",
-                                    localCopyError,
-                                )
-                            }
-                            if (listeningGroupId == groupId && listeningUserId == currentUserId) {
-                                _replyingTo.value = null
-                            }
-                            onResult(true, null)
-                        }
-                    }
-                }
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.e(
-                    "GroupChatViewModel",
-                    "Encrypted group message was not queued; plaintext fallback is disabled.",
-                    e,
-                )
-                if (pendingIntentPersisted) {
-                    onResult(
-                        true,
-                        "Message is saved securely on this device. Delivery will retry when the group encryption prerequisites are ready.",
-                    )
-                } else {
-                    onResult(
-                        false,
-                        e.message ?: "Encrypted group message could not be queued.",
-                    )
-                }
+                    onResult(true, null)
+                },
+            )
+            result.onFailure { error ->
+                Log.e("GroupChatViewModel", "Group E2EE send failed for $messageId", error)
+                onResult(true, error.localizedMessage ?: "Message could not be sent. Tap the message to retry.")
             }
+        }
+    }
+
+    fun sendDisappearingTimerUpdate(
+        timer: DisappearingTimer,
+        currentUserId: String,
+        senderNickname: String,
+    ) {
+        val groupId = listeningGroupId
+        if (groupId.isBlank() || currentUserId.isBlank()) return
+        val messageId = chatRepository.generateMessageId(groupId) ?: return
+        val memberUids = _group.value?.members?.keys?.toList().orEmpty()
+        val fallbackText = if (timer == DisappearingTimer.OFF) {
+            "Disappearing messages were turned off."
+        } else {
+            "Disappearing messages set to ${timer.label.lowercase()}."
+        }
+        val payload = EncryptedMessageContentCodec.encodeDisappearingTimer(
+            timerMs = timer.durationMs,
+            fallbackText = fallbackText,
+        )
+        viewModelScope.launch {
+            DirectE2eeMessageService.sendGroupMessage(
+                groupId = groupId,
+                messageId = messageId,
+                text = payload,
+                senderId = currentUserId,
+                senderNickname = senderNickname,
+                memberUids = memberUids,
+                sentAtMillis = FirebaseServerClock.now(),
+            )
+        }
+    }
+
+    fun sendPinMessageUpdate(
+        targetMessageId: String,
+        currentUserId: String,
+        senderNickname: String,
+    ) {
+        val groupId = listeningGroupId
+        if (groupId.isBlank() || currentUserId.isBlank()) return
+        val messageId = chatRepository.generateMessageId(groupId) ?: return
+        val memberUids = _group.value?.members?.keys?.toList().orEmpty()
+        val fallbackText = if (targetMessageId.isBlank()) {
+            "Unpinned a message."
+        } else {
+            "Pinned a message."
+        }
+        val payload = EncryptedMessageContentCodec.encodePinMessage(
+            targetMessageId = targetMessageId,
+            fallbackText = fallbackText,
+        )
+        viewModelScope.launch {
+            DirectE2eeMessageService.sendGroupMessage(
+                groupId = groupId,
+                messageId = messageId,
+                text = payload,
+                senderId = currentUserId,
+                senderNickname = senderNickname,
+                memberUids = memberUids,
+                sentAtMillis = FirebaseServerClock.now(),
+            )
+        }
+    }
+
+    fun retryPendingMessage(
+        message: Message,
+        currentUserId: String,
+        senderNickname: String,
+        onResult: (Boolean, String?) -> Unit
+    ) {
+        val groupId = listeningGroupId
+        if (groupId.isBlank() || currentUserId.isBlank() || message.id.isBlank()) {
+            onResult(false, "Cannot retry this message right now.")
+            return
+        }
+        val memberUids = _group.value?.members?.keys?.toList().orEmpty()
+        viewModelScope.launch {
+            val result = DirectE2eeMessageService.sendGroupMessage(
+                groupId = groupId,
+                messageId = message.id,
+                text = message.text,
+                senderId = currentUserId,
+                senderNickname = senderNickname,
+                memberUids = memberUids,
+                replyTo = message.replyTo,
+                sentAtMillis = message.timestamp,
+            )
+            result
+                .onSuccess { onResult(true, null) }
+                .onFailure { error ->
+                    onResult(false, error.message ?: "Could not resend group message.")
+                }
         }
     }
     fun editMessage(
@@ -981,29 +1301,56 @@ class GroupChatViewModel : ViewModel() {
         }
     }
 
+    fun stageDeleteForMe(messageIds: Set<String>): String? {
+        if (listeningGroupId.isBlank() || messageIds.isEmpty()) {
+            return "No messages selected."
+        }
+        val pendingIdsForChat = _pendingEncryptedMessages.value.mapTo(mutableSetOf()) { it.messageId }
+        if (messageIds.any { it in pendingIdsForChat }) {
+            return "This encrypted group message is still waiting for secure delivery and cannot be deleted yet."
+        }
+        if (_replyingTo.value?.id in messageIds) {
+            _replyingTo.value = null
+        }
+        if (_editingMessage.value?.id in messageIds) {
+            _editingMessage.value = null
+        }
+        _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value + messageIds
+        return null
+    }
+
+    fun undoDeleteForMe(messageIds: Set<String>) {
+        if (messageIds.isEmpty()) return
+        _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value - messageIds
+    }
+
     fun deleteMessagesForMe(
         messageIds: Set<String>,
         onResult: (Boolean, String?) -> Unit
     ) {
         val groupId = listeningGroupId
         if (groupId.isBlank() || messageIds.isEmpty()) {
+            _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value - messageIds
             onResult(false, "No messages selected.")
             return
         }
 
         val ownerUserId = FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
         if (ownerUserId.isBlank()) {
+            _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value - messageIds
             onResult(false, "You are not authenticated.")
             return
         }
 
         val pendingIdsForChat = _pendingEncryptedMessages.value.mapTo(mutableSetOf()) { it.messageId }
         if (messageIds.any { it in pendingIdsForChat }) {
+            _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value - messageIds
             onResult(false, "This encrypted group message is still waiting for secure delivery and cannot be deleted yet.")
             return
         }
         val encryptedIdsForChat = _encryptedMessages.value.mapTo(mutableSetOf()) { it.messageId }
-        viewModelScope.launch {
+        val targetMessages = _messages.value.filter { it.id in messageIds }
+        deleteCommitScope.launch {
             for (messageId in messageIds) {
                 if (messageId in encryptedIdsForChat) {
                     try {
@@ -1013,20 +1360,45 @@ class GroupChatViewModel : ViewModel() {
                             messageId = messageId,
                         )
                     } catch (error: Exception) {
-                        onResult(false, error.localizedMessage ?: "Could not delete encrypted group message for you.")
+                        _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value - messageIds
+                        withContext(Dispatchers.Main) {
+                            onResult(false, error.localizedMessage ?: "Could not delete encrypted group message for you.")
+                        }
                         return@launch
                     }
                 } else {
                     val result = chatRepository.deleteMessageForMe(groupId, messageId)
                     if (result.isFailure) {
-                        onResult(false, result.exceptionOrNull()?.message ?: "Could not delete message for you.")
+                        _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value - messageIds
+                        withContext(Dispatchers.Main) {
+                            onResult(false, result.exceptionOrNull()?.message ?: "Could not delete message for you.")
+                        }
                         return@launch
                     }
                 }
             }
-            onResult(true, null)
+            _pendingDeleteForMeIds.value = _pendingDeleteForMeIds.value - messageIds
+            withContext(Dispatchers.Main) {
+                onResult(true, null)
+            }
+            delay(350L)
+            EncryptedMediaCache.deleteMediaForMessages(
+                InChatApplication.instance,
+                targetMessages,
+            )
         }
     }
+
+    private fun Message.replyQuoteText(): String =
+        text.trim().ifBlank {
+            val isViewOnce = attachment?.viewOnce == true
+            when (attachment?.type) {
+                "photo" -> if (isViewOnce) "View once photo" else "Photo"
+                "video" -> if (isViewOnce) "View once video" else "Video"
+                "audio" -> "Voice message"
+                else -> ""
+            }
+        }
 
     fun deleteMessagesForEveryone(
         messageIds: Set<String>,
@@ -1050,16 +1422,40 @@ class GroupChatViewModel : ViewModel() {
             onResult(false, "You can only delete your own messages for everyone.")
             return
         }
+        val now = FirebaseServerClock.now()
+        if (selectedMessages.any { it.timestamp <= 0L || (now - it.timestamp).coerceAtLeast(0L) >= DELETE_FOR_EVERYONE_WINDOW_MS }) {
+            onResult(false, "Messages older than 7 days can no longer be deleted for everyone.")
+            return
+        }
+        if (_replyingTo.value?.id in messageIds) {
+            _replyingTo.value = null
+        }
+        if (_editingMessage.value?.id in messageIds) {
+            _editingMessage.value = null
+        }
 
         viewModelScope.launch {
-            for (messageId in messageIds) {
-                val result = chatRepository.deleteMessage(groupId, messageId)
-                if (result.isFailure) {
-                    onResult(false, result.exceptionOrNull()?.message ?: "Could not delete message for everyone.")
-                    return@launch
+            val result = DirectE2eeMessageService.deleteMessagesForEveryone(
+                chatId = groupId,
+                messageIds = selectedMessages.map { it.id },
+                senderId = currentUserId,
+            )
+            if (result.isFailure) {
+                onResult(false, result.exceptionOrNull()?.message ?: "Could not delete messages for everyone.")
+                return@launch
+            }
+            val attachmentRepo = CloudflareAttachmentRepository()
+            for (msg in selectedMessages) {
+                val mediaId = msg.attachment?.storageKey
+                if (!mediaId.isNullOrBlank() && !mediaId.startsWith("uploading_")) {
+                    launch(Dispatchers.IO) {
+                        runCatching { attachmentRepo.deleteEncryptedMedia(mediaId) }
+                    }
                 }
             }
             onResult(true, null)
+            delay(350L)
+            EncryptedMediaCache.deleteMediaForMessages(InChatApplication.instance, selectedMessages)
         }
     }
 
@@ -1076,6 +1472,9 @@ class GroupChatViewModel : ViewModel() {
             return
         }
         viewModelScope.launch {
+            _pendingDeleteForMeIds.value = emptySet()
+            _replyingTo.value = null
+            _editingMessage.value = null
             val result = chatRepository.clearChatForMe(groupId, pendingIds)
             if (result.isFailure) {
                 onResult(false, result.exceptionOrNull()?.message)
@@ -1086,12 +1485,174 @@ class GroupChatViewModel : ViewModel() {
                     ownerUserId = ownerUserId,
                     groupId = groupId,
                 )
+                val snapshotMessages = _messages.value
                 onResult(true, null)
+                delay(350L)
+                EncryptedMediaCache.deleteMediaForMessages(InChatApplication.instance, snapshotMessages)
             } catch (error: Exception) {
                 onResult(
                     false,
                     error.localizedMessage ?: "Legacy history was cleared, but encrypted group history could not be cleared.",
                 )
+            }
+        }
+    }
+
+    fun sendMediaFromUri(
+        context: Context,
+        uri: Uri,
+        caption: String = "",
+        viewOnce: Boolean = false,
+        currentUserId: String,
+        senderNickname: String,
+        onResult: (Boolean, String?) -> Unit,
+    ) {
+        val groupId = listeningGroupId
+        val memberUids = _group.value?.members?.keys?.toList().orEmpty()
+        if (
+            groupId.isBlank() ||
+            currentUserId.isBlank() ||
+            (memberUids.isEmpty() && !SimpleE2eeKeyManager.hasLocalGroupKey(currentUserId, groupId))
+        ) {
+            onResult(false, "Group is not ready yet.")
+            return
+        }
+        val reply = _replyingTo.value?.let {
+            ReplyTo(
+                messageId = it.id,
+                senderId = it.senderId,
+                senderNickname = if (it.senderId == currentUserId || it.senderNickname == "You") {
+                    senderNickname
+                } else {
+                    it.senderNickname
+                },
+                text = it.replyQuoteText(),
+            )
+        }
+        _replyingTo.value = null
+        val cleanCaption = caption.trim()
+        val messageId = database.getReference("chats").child(groupId).child("messages").push().key
+            ?: "gmedia_${System.currentTimeMillis()}"
+        val sentAtMillis = FirebaseServerClock.now()
+        val optimisticMessage = Message(
+            id = messageId,
+            senderId = currentUserId,
+            senderNickname = "You",
+            text = cleanCaption,
+            timestamp = sentAtMillis,
+            replyTo = reply,
+            attachment = OptimisticMediaOutbox.buildOptimisticAttachment(
+                context = context.applicationContext,
+                uri = uri,
+                messageId = messageId,
+                viewOnce = viewOnce,
+            ),
+        )
+        OptimisticMediaOutbox.add(groupId, optimisticMessage)
+
+        viewModelScope.launch {
+            val uploaded = withContext(Dispatchers.IO) {
+                EncryptedMediaSender.prepareEncryptAndUploadFromUri(
+                    context = context.applicationContext,
+                    uri = uri,
+                    viewOnce = viewOnce,
+                )
+            }
+            val envelope = uploaded.getOrElse { error ->
+                OptimisticMediaOutbox.remove(groupId, messageId)
+                onResult(false, error.localizedMessage ?: "Could not upload encrypted media.")
+                return@launch
+            }
+            val sendResult = DirectE2eeMessageService.sendGroupMessage(
+                groupId = groupId,
+                messageId = messageId,
+                text = cleanCaption,
+                senderId = currentUserId,
+                senderNickname = senderNickname,
+                memberUids = memberUids,
+                replyTo = reply,
+                sentAtMillis = sentAtMillis,
+                mediaEnvelope = envelope,
+            )
+            OptimisticMediaOutbox.remove(groupId, messageId)
+            if (sendResult.isSuccess) {
+                onResult(true, null)
+            } else {
+                onResult(false, sendResult.exceptionOrNull()?.localizedMessage ?: "Group media send failed.")
+            }
+        }
+    }
+
+    fun sendVoiceNote(
+        context: Context,
+        audioFile: File,
+        currentUserId: String,
+        senderNickname: String,
+        onResult: (Boolean, String?) -> Unit,
+    ) {
+        val groupId = listeningGroupId
+        val memberUids = _group.value?.members?.keys?.toList().orEmpty()
+        if (
+            groupId.isBlank() ||
+            currentUserId.isBlank() ||
+            (memberUids.isEmpty() && !SimpleE2eeKeyManager.hasLocalGroupKey(currentUserId, groupId))
+        ) {
+            onResult(false, "Group is not ready yet.")
+            return
+        }
+        val reply = _replyingTo.value?.let {
+            ReplyTo(
+                messageId = it.id,
+                senderId = it.senderId,
+                senderNickname = if (it.senderId == currentUserId || it.senderNickname == "You") {
+                    senderNickname
+                } else {
+                    it.senderNickname
+                },
+                text = it.replyQuoteText(),
+            )
+        }
+        _replyingTo.value = null
+        val messageId = database.getReference("chats").child(groupId).child("messages").push().key
+            ?: "gvoice_${System.currentTimeMillis()}"
+        val sentAtMillis = FirebaseServerClock.now()
+        val optimisticMessage = Message(
+            id = messageId,
+            senderId = currentUserId,
+            senderNickname = "You",
+            text = "",
+            timestamp = sentAtMillis,
+            replyTo = reply,
+            attachment = OptimisticMediaOutbox.buildOptimisticAudioAttachment(audioFile, messageId),
+        )
+        OptimisticMediaOutbox.add(groupId, optimisticMessage)
+
+        viewModelScope.launch {
+            val uploaded = withContext(Dispatchers.IO) {
+                EncryptedMediaSender.prepareEncryptAndUploadAudio(context.applicationContext, audioFile)
+            }
+            audioFile.delete()
+            val envelope = uploaded.getOrElse { error ->
+                OptimisticMediaOutbox.remove(groupId, messageId)
+                onResult(false, error.localizedMessage ?: "Could not upload voice note.")
+                return@launch
+            }
+            val sendResult = DirectE2eeMessageService.sendGroupMessage(
+                groupId = groupId,
+                messageId = messageId,
+                text = "",
+                senderId = currentUserId,
+                senderNickname = senderNickname,
+                memberUids = memberUids,
+                replyTo = reply,
+                sentAtMillis = sentAtMillis,
+                mediaEnvelope = envelope,
+            )
+            OptimisticMediaOutbox.remove(groupId, messageId)
+            if (sendResult.isSuccess) {
+                onResult(true, null)
+            } else {
+                onResult(false, sendResult.exceptionOrNull()?.localizedMessage ?: "Voice note send failed.")
             }
         }
     }
@@ -1129,6 +1690,47 @@ class GroupChatViewModel : ViewModel() {
         }
     }
 
+    private fun captureGroupReadCursor(
+        groupId: String,
+        currentUserId: String
+    ) {
+        readCursorJob?.cancel()
+        val cacheKey = "$currentUserId:$groupId"
+        val cachedOwnRead = ownReadCursorCache[cacheKey]?.takeIf { it > 0L }
+        _newMessagesAfterTimestamp.value = cachedOwnRead
+        _readCursorInitialized.value = false
+
+        readCursorJob = viewModelScope.launch {
+            val previousReadTimestamp = try {
+                withTimeoutOrNull(2_500L) {
+                    groupRepository.getGroupReadTimestamp(
+                        currentUserId = currentUserId,
+                        groupId = groupId
+                    )
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(
+                    "GroupChatViewModel",
+                    "Previous group read cursor unavailable; NEW divider will be omitted.",
+                    e
+                )
+                null
+            }
+
+            if (listeningGroupId == groupId && listeningUserId == currentUserId) {
+                if (previousReadTimestamp != null) {
+                    if (previousReadTimestamp > 0L) {
+                        ownReadCursorCache[cacheKey] = previousReadTimestamp
+                    }
+                    _newMessagesAfterTimestamp.value = previousReadTimestamp.takeIf { it > 0L }
+                }
+                _readCursorInitialized.value = true
+            }
+        }
+    }
+
     fun markGroupRead(
         currentUserId: String,
         timestamp: Long
@@ -1141,11 +1743,14 @@ class GroupChatViewModel : ViewModel() {
             return
         }
 
+        ownReadCursorCache["$currentUserId:$listeningGroupId"] = timestamp
+        val sendReceipt = _readReceiptsEnabled.value
         viewModelScope.launch {
             groupRepository.markGroupRead(
                 currentUserId = currentUserId,
                 groupId = listeningGroupId,
-                timestamp = timestamp
+                timestamp = timestamp,
+                sendReadReceipt = sendReceipt,
             )
         }
     }
@@ -1160,19 +1765,33 @@ class GroupChatViewModel : ViewModel() {
         reaction: String,
         currentUserId: String
     ) {
-
-        if (listeningGroupId.isBlank() || isEncryptedGroupMessage(messageId)) {
+        val groupId = listeningGroupId
+        if (
+            groupId.isBlank() ||
+            messageId.isBlank() ||
+            currentUserId.isBlank() ||
+            reaction.isBlank()
+        ) {
+            return
+        }
+        val currentGroup = _group.value
+        if (currentGroup != null && currentUserId !in currentGroup.members.keys) {
+            return
+        }
+        if (messageId in _pendingMessageIds.value) {
             return
         }
 
         viewModelScope.launch {
-            chatRepository
-                .toggleReaction(
-                    chatId = listeningGroupId,
-                    messageId = messageId,
-                    userId = currentUserId,
-                    reaction = reaction
-                )
+            DirectE2eeMessageService.toggleGroupReaction(
+                groupId = groupId,
+                messageId = messageId,
+                reaction = reaction,
+                currentUserId = currentUserId,
+                memberUids = currentGroup?.members?.keys?.toList().orEmpty(),
+            ).onFailure { error ->
+                Log.e("GroupChatViewModel", "Encrypted group reaction failed", error)
+            }
         }
     }
 
@@ -1185,16 +1804,82 @@ class GroupChatViewModel : ViewModel() {
         awaitClose { auth.removeAuthStateListener(listener) }
     }
 
+    fun onTypingChanged(
+        currentUserId: String,
+        isTyping: Boolean
+    ) {
+        val groupId = listeningGroupId
+        val currentGroup = _group.value
+        if (
+            groupId.isBlank() ||
+            currentUserId.isBlank() ||
+            currentGroup == null ||
+            currentUserId !in currentGroup.members.keys ||
+            _editingMessage.value != null
+        ) {
+            return
+        }
+
+        if (!_typingIndicatorEnabled.value) {
+            clearTypingState(currentUserId, groupId)
+            return
+        }
+
+        activeTypingUserId = currentUserId
+        val typingRef = database.getReference("typing")
+            .child(groupId)
+            .child(currentUserId)
+
+        typingResetJob?.cancel()
+        if (!isTyping) {
+            typingRef.setValue(false)
+            return
+        }
+
+        typingRef.setValue(true)
+        typingResetJob = viewModelScope.launch {
+            delay(3000)
+            if (listeningGroupId == groupId && _editingMessage.value == null) {
+                typingRef.setValue(false)
+            }
+        }
+    }
+
+    private fun clearTypingState(currentUserId: String, groupId: String) {
+        typingResetJob?.cancel()
+        typingResetJob = null
+        if (currentUserId.isNotBlank() && groupId.isNotBlank()) {
+            database.getReference("typing")
+                .child(groupId)
+                .child(currentUserId)
+                .setValue(false)
+        }
+        if (activeTypingUserId == currentUserId) {
+            activeTypingUserId = ""
+        }
+    }
+
     override fun onCleared() {
+        if (activeTypingUserId.isNotBlank() && listeningGroupId.isNotBlank()) {
+            clearTypingState(activeTypingUserId, listeningGroupId)
+        }
         groupJob?.cancel()
+        rtdbGroupSyncJob?.cancel()
+        groupDeliveredJob?.cancel()
         messagesJob?.cancel()
         encryptedMessagesJob?.cancel()
         pendingMessagesJob?.cancel()
         pendingIntentRetryJob?.cancel()
         trustChangeRetryJob?.cancel()
         connectionListenerJob?.cancel()
+        readCursorJob?.cancel()
+        typingPreferenceJob?.cancel()
+        readReceiptPreferenceJob?.cancel()
+        typingResetJob?.cancel()
         groupReadJobs.values.forEach { it.cancel() }
         groupReadJobs.clear()
+        groupTypingJobs.values.forEach { it.cancel() }
+        groupTypingJobs.clear()
         chatRepository.clearOlderMessagePages(listeningGroupId)
         super.onCleared()
     }

@@ -36,12 +36,15 @@ import com.example.inchat.crypto.OlmInboundDeliveryLedger
 import com.example.inchat.crypto.OlmRelayOrigin
 import com.example.inchat.crypto.TrustedDeviceRepository
 import com.example.inchat.data.local.LocalChatDatabase
+import com.example.inchat.data.model.GroupCryptoMembershipSnapshot
 import com.example.inchat.data.repository.GroupChatRepository
 import com.example.inchat.data.repository.CloudflareWorkerConfig
 import com.example.inchat.notification.EncryptedMessageNotificationPublisher
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -335,12 +338,127 @@ internal object EncryptedOlmInboxPipeline {
                 },
             )
             // A relay acknowledgement/removal can fail after some other deliveries
-            // have already been staged in Room. Still process the durable local queue
-            // in this pass; preserve the relay failure as a WorkManager retry signal.
+            // have already been staged in Room. Run durable receipt decryption
+            // concurrently as soon as receipts are staged so incoming messages
+            // reach the UI without waiting for remote ACK/delete round trips.
+            var stagedProcessingOutcome: kotlin.Result<com.example.inchat.crypto.OlmPendingReceiptProcessingResult?>? = null
+            suspend fun runDurableReceipts(): com.example.inchat.crypto.OlmPendingReceiptProcessingResult? {
+                // Inbox polling can suspend while Firebase auth changes. Do not
+                // build a receipt processor under a different account than this worker owns.
+                if (FirebaseAuth.getInstance().currentUser?.uid != ownerUserId) {
+                    return null
+                }
+                // Decryption remains isolated from plaintext Firebase listeners and UI.
+                // Only automatically pinned, unchanged, signature-verified bundles reach the handoff.
+                val olmSessionRepository = OlmSessionRepository(appContext)
+                val megolmSessionRepository = MegolmSessionRepository(appContext) {
+                    FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+                }
+                val groupRepository = GroupChatRepository()
+                val passMembershipCache = ConcurrentHashMap<String, GroupCryptoMembershipSnapshot>()
+                val passMembershipLocks = ConcurrentHashMap<String, Mutex>()
+                suspend fun getPassGroupMembership(groupId: String): GroupCryptoMembershipSnapshot? {
+                    passMembershipCache[groupId]?.let { return it }
+                    return passMembershipLocks.getOrPut(groupId) { Mutex() }.withLock {
+                        passMembershipCache[groupId]
+                            ?: groupRepository.getGroupCryptoMembershipSnapshot(groupId)?.also { snapshot ->
+                                if (snapshot.isValid()) {
+                                    passMembershipCache[groupId] = snapshot
+                                }
+                            }
+                    }
+                }
+                val groupMessageHandoff = DefaultOlmInboundGroupMessageHandoff(
+                    membershipForGroup = ::getPassGroupMembership,
+                    sessionRepository = megolmSessionRepository,
+                    messageRepository = EncryptedGroupMessageRepository(
+                        dao = database.encryptedGroupMessageDao(),
+                    ),
+                    authenticatedLocalUserId = {
+                        FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+                    },
+                    trustVerifier = trustRepository,
+                )
+                val groupSessionKeyHandoff = DefaultOlmInboundGroupSessionKeyHandoff(
+                    membershipForGroup = ::getPassGroupMembership,
+                    keyImporter = megolmSessionRepository,
+                    authenticatedLocalUserId = {
+                        FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+                    },
+                    trustVerifier = trustRepository,
+                )
+                val handoffCoordinator = OlmInboundHandoffCoordinator(
+                    database = database,
+                    receiptDao = database.olmInboundReceiptDao(),
+                    sessionRepository = olmSessionRepository,
+                    authenticatedLocalUserId = {
+                        FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
+                    },
+                    trustVerifier = trustRepository,
+                    encryptedMessageDao = database.encryptedOlmMessageDao(),
+                    groupMessageHandoff = groupMessageHandoff,
+                    groupSessionKeyHandoff = groupSessionKeyHandoff,
+                    megolmSessionRepository = megolmSessionRepository,
+                )
+                val deviceDirectory = DeviceKeyDirectoryRepository()
+                val processor = OlmPendingReceiptProcessor(
+                    receiptDao = database.olmInboundReceiptDao(),
+                    remoteDevicesForUser = deviceDirectory::getUserDevices,
+                    trustVerifier = trustRepository,
+                    authenticatedLocalUserId = {
+                        FirebaseAuth.getInstance().currentUser?.uid
+                    },
+                    expectedLocalUserId = ownerUserId,
+                    handoff = OlmInboundReceiptHandoff { receiptId, remoteDevice, senderUid, kind, localUid ->
+                        handoffCoordinator.process(
+                            receiptId = receiptId,
+                            remoteDevice = remoteDevice,
+                            remoteDeviceUserId = senderUid,
+                            ciphertextKind = kind,
+                            localUserId = localUid,
+                        ) { payload ->
+                            DecryptedOlmMessage(
+                                ownerUserId = payload.recipientUserId,
+                                conversationId = payload.conversationId,
+                                messageId = payload.messageId,
+                                conversationPeerUserId = payload.conversationPeerUserId,
+                                senderUserId = payload.senderUserId,
+                                senderDeviceId = payload.senderDeviceId,
+                                recipientUserId = payload.recipientUserId,
+                                recipientDeviceId = payload.recipientDeviceId,
+                                sentAtMillis = payload.sentAtMillis,
+                                text = payload.text,
+                            )
+                        }
+                    },
+                    finalizer = OlmCommittedReceiptFinalizer { receiptId, localUid ->
+                        handoffCoordinator.finalizePreviouslyCommitted(receiptId, localUid)
+                    },
+                )
+                val handoffStartedAt = SystemClock.elapsedRealtime()
+                return processor.processPending().also {
+                    Log.i(
+                        TAG,
+                        "Encrypted decrypt and handoff duration ms=" +
+                            (SystemClock.elapsedRealtime() - handoffStartedAt).coerceAtLeast(0L),
+                    )
+                }
+            }
+
             val passOutcome = receiveAndProcessDurableInbox(
                 receive = {
                     val mailboxReceiveStartedAt = SystemClock.elapsedRealtime()
-                    receiver.receivePending().also {
+                    receiver.receivePending(
+                        onReceiptsStaged = {
+                            stagedProcessingOutcome = try {
+                                kotlin.Result.success(runDurableReceipts())
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (error: Exception) {
+                                kotlin.Result.failure(error)
+                            }
+                        },
+                    ).also {
                         Log.i(
                             TAG,
                             "Encrypted mailbox receive duration ms=" +
@@ -349,94 +467,7 @@ internal object EncryptedOlmInboxPipeline {
                     }
                 },
                 processDurableReceipts = {
-                    // Inbox polling can suspend while Firebase auth changes. Do not
-                    // build a receipt processor under a different account than this worker owns.
-                    if (FirebaseAuth.getInstance().currentUser?.uid != ownerUserId) {
-                        null
-                    } else {
-                        // Decryption remains isolated from plaintext Firebase listeners and UI.
-                        // Only automatically pinned, unchanged, signature-verified bundles reach the handoff.
-                        val olmSessionRepository = OlmSessionRepository(appContext)
-                        val megolmSessionRepository = MegolmSessionRepository(appContext) {
-                            FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
-                        }
-                        val groupRepository = GroupChatRepository()
-                        val groupMessageHandoff = DefaultOlmInboundGroupMessageHandoff(
-                            membershipForGroup = groupRepository::getGroupCryptoMembershipSnapshot,
-                            sessionRepository = megolmSessionRepository,
-                            messageRepository = EncryptedGroupMessageRepository(
-                                dao = database.encryptedGroupMessageDao(),
-                            ),
-                            authenticatedLocalUserId = {
-                                FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
-                            },
-                            trustVerifier = trustRepository,
-                        )
-                        val groupSessionKeyHandoff = DefaultOlmInboundGroupSessionKeyHandoff(
-                            membershipForGroup = groupRepository::getGroupCryptoMembershipSnapshot,
-                            keyImporter = megolmSessionRepository,
-                            authenticatedLocalUserId = {
-                                FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
-                            },
-                            trustVerifier = trustRepository,
-                        )
-                        val handoffCoordinator = OlmInboundHandoffCoordinator(
-                            database = database,
-                            receiptDao = database.olmInboundReceiptDao(),
-                            sessionRepository = olmSessionRepository,
-                            authenticatedLocalUserId = {
-                                FirebaseAuth.getInstance().currentUser?.uid.orEmpty()
-                            },
-                            trustVerifier = trustRepository,
-                            encryptedMessageDao = database.encryptedOlmMessageDao(),
-                            groupMessageHandoff = groupMessageHandoff,
-                            groupSessionKeyHandoff = groupSessionKeyHandoff,
-                            megolmSessionRepository = megolmSessionRepository,
-                        )
-                        val deviceDirectory = DeviceKeyDirectoryRepository()
-                        val processor = OlmPendingReceiptProcessor(
-                            receiptDao = database.olmInboundReceiptDao(),
-                            remoteDevicesForUser = deviceDirectory::getUserDevices,
-                            trustVerifier = trustRepository,
-                            authenticatedLocalUserId = {
-                                FirebaseAuth.getInstance().currentUser?.uid
-                            },
-                            expectedLocalUserId = ownerUserId,
-                            handoff = OlmInboundReceiptHandoff { receiptId, remoteDevice, senderUid, kind, localUid ->
-                                handoffCoordinator.process(
-                                    receiptId = receiptId,
-                                    remoteDevice = remoteDevice,
-                                    remoteDeviceUserId = senderUid,
-                                    ciphertextKind = kind,
-                                    localUserId = localUid,
-                                ) { payload ->
-                                    DecryptedOlmMessage(
-                                        ownerUserId = payload.recipientUserId,
-                                        conversationId = payload.conversationId,
-                                        messageId = payload.messageId,
-                                        conversationPeerUserId = payload.conversationPeerUserId,
-                                        senderUserId = payload.senderUserId,
-                                        senderDeviceId = payload.senderDeviceId,
-                                        recipientUserId = payload.recipientUserId,
-                                        recipientDeviceId = payload.recipientDeviceId,
-                                        sentAtMillis = payload.sentAtMillis,
-                                        text = payload.text,
-                                    )
-                                }
-                            },
-                            finalizer = OlmCommittedReceiptFinalizer { receiptId, localUid ->
-                                handoffCoordinator.finalizePreviouslyCommitted(receiptId, localUid)
-                            },
-                        )
-                        val handoffStartedAt = SystemClock.elapsedRealtime()
-                        processor.processPending().also {
-                            Log.i(
-                                TAG,
-                                "Encrypted decrypt and handoff duration ms=" +
-                                    (SystemClock.elapsedRealtime() - handoffStartedAt).coerceAtLeast(0L),
-                            )
-                        }
-                    }
+                    stagedProcessingOutcome?.getOrThrow() ?: runDurableReceipts()
                 },
             )
             val result = passOutcome.receiveResult
@@ -456,6 +487,10 @@ internal object EncryptedOlmInboxPipeline {
             val notificationStartedAt = SystemClock.elapsedRealtime()
             val encryptedNotifications = EncryptedMessageNotificationPublisher(appContext)
             val directMessageDao = database.encryptedOlmMessageDao()
+            // Reuse the device-local vaults for this batch. Preview decryption
+            // reads only the authenticated, already-committed Room ciphertext.
+            val directNotificationVault = com.example.inchat.crypto.EncryptedOlmMessageVault()
+            val groupNotificationVault = com.example.inchat.crypto.EncryptedGroupMessageVault()
             for (message in directMessageDao.getPendingNotificationMessages(
                 ownerUserId = ownerUserId,
                 limit = MAX_NOTIFICATION_BATCH_SIZE,
@@ -463,9 +498,25 @@ internal object EncryptedOlmInboxPipeline {
                 if (FirebaseAuth.getInstance().currentUser?.uid != ownerUserId) {
                     return EncryptedOlmInboxExecutionResult.SUCCESS
                 }
-                encryptedNotifications.notifyDirectMessage(
+                encryptedNotifications.notifyDirectMessageWithMetadata(
                     conversationId = message.conversationId,
                     senderUserId = message.senderUserId,
+                    recipientUserId = ownerUserId,
+                    messagePreview = {
+                        try {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                check(FirebaseAuth.getInstance().currentUser?.uid == ownerUserId) {
+                                    "Account changed before decrypting notification preview"
+                                }
+                                directNotificationVault.decrypt(message).text
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            Log.w(TAG, "Could not decrypt a direct notification preview.", error)
+                            ""
+                        }
+                    },
                 )
                 directMessageDao.markNotificationPublished(
                     ownerUserId = ownerUserId,
@@ -482,9 +533,25 @@ internal object EncryptedOlmInboxPipeline {
                 if (FirebaseAuth.getInstance().currentUser?.uid != ownerUserId) {
                     return EncryptedOlmInboxExecutionResult.SUCCESS
                 }
-                encryptedNotifications.notifyGroupMessage(
+                encryptedNotifications.notifyGroupMessageWithMetadata(
                     groupId = message.groupId,
                     senderUserId = message.senderUserId,
+                    recipientUserId = ownerUserId,
+                    messagePreview = {
+                        try {
+                            kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                check(FirebaseAuth.getInstance().currentUser?.uid == ownerUserId) {
+                                    "Account changed before decrypting group notification preview"
+                                }
+                                groupNotificationVault.decrypt(message).text
+                            }
+                        } catch (cancelled: CancellationException) {
+                            throw cancelled
+                        } catch (error: Exception) {
+                            Log.w(TAG, "Could not decrypt a group notification preview.", error)
+                            ""
+                        }
+                    },
                 )
                 groupMessageDao.markNotificationPublished(
                     ownerUserId = ownerUserId,

@@ -26,7 +26,7 @@ class ChatDeliveryStatusTest {
     @Test
     fun messagesAfterBothCursorsRemainSent() {
         assertEquals(MessageDeliveryStatus.SENT,
-            getMessageDeliveryStatus(message(3_000L), 2_000L, 2_000L, emptySet(), true, 4_000L))
+            getMessageDeliveryStatus(message(10_000L), 2_000L, 2_000L, emptySet(), true, 11_000L))
     }
 
     @Test

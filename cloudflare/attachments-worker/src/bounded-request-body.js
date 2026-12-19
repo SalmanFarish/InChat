@@ -10,7 +10,7 @@ export class PayloadTooLargeError extends Error {
   }
 }
 
-export async function readRequestTextLimited(request, maxBytes) {
+export async function readRequestBytesLimited(request, maxBytes) {
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) {
     throw new TypeError("A non-negative safe byte limit is required.");
   }
@@ -27,7 +27,7 @@ export async function readRequestTextLimited(request, maxBytes) {
   }
 
   const reader = request.body?.getReader();
-  if (!reader) return "";
+  if (!reader) return new Uint8Array(0);
 
   const chunks = [];
   let totalBytes = 0;
@@ -55,5 +55,11 @@ export async function readRequestTextLimited(request, maxBytes) {
     bodyBytes.set(chunk, offset);
     offset += chunk.byteLength;
   }
+  return bodyBytes;
+}
+
+export async function readRequestTextLimited(request, maxBytes) {
+  const bodyBytes = await readRequestBytesLimited(request, maxBytes);
+  if (bodyBytes.byteLength === 0) return "";
   return new TextDecoder("utf-8", { fatal: true }).decode(bodyBytes);
 }

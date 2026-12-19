@@ -1,5 +1,8 @@
 package com.example.inchat.data.repository
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.Base64
 import android.util.Log
 
 import com.example.inchat.InChatApplication
@@ -10,6 +13,7 @@ import com.example.inchat.data.model.Group
 import com.example.inchat.data.model.GroupCryptoMembershipSnapshot
 import com.example.inchat.data.model.Message
 import com.example.inchat.data.model.ReplyTo
+import com.example.inchat.ui.profile.ProfilePhotoCache
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.database.DataSnapshot
 import com.google.firebase.database.DatabaseError
@@ -17,6 +21,7 @@ import com.google.firebase.database.FirebaseDatabase
 import com.google.firebase.database.MutableData
 import com.google.firebase.database.Transaction
 import com.google.firebase.database.ServerValue
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.awaitClose
@@ -29,10 +34,29 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.tasks.await
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import kotlin.math.max
 
 class GroupChatRepository {
 
+    companion object {
+        private const val GROUP_PHOTO_MAX_BYTES = 200 * 1024
+        private const val GROUP_PHOTO_PREFIX = "data:image/jpeg;base64,"
+        private const val GROUP_PHOTO_MAX_DIMENSION = 512
+        private const val GROUP_PHOTO_INITIAL_QUALITY = 80
+        private const val GROUP_PHOTO_MIN_QUALITY = 45
+
+        private val cryptoMembershipCache =
+            java.util.concurrent.ConcurrentHashMap<String, GroupCryptoMembershipSnapshot>()
+
+        private val groupCache =
+            java.util.concurrent.ConcurrentHashMap<String, Group>()
+
+        fun groupPhotoCacheKey(groupId: String): String = "group_$groupId"
+    }
 
     private val database =
         FirebaseDatabase.getInstance()
@@ -43,7 +67,8 @@ class GroupChatRepository {
     suspend fun createGroup(
         currentUserId: String,
         groupName: String,
-        memberIds: List<String>
+        memberIds: List<String>,
+        groupPhotoBytes: ByteArray? = null,
     ): Result<String> {
         return try {
             val firebaseUser = auth.currentUser
@@ -90,6 +115,22 @@ class GroupChatRepository {
 
             dispatchGroupMembershipActivity(groupId, activityMessageId)
             syncGroupTopicMembers(groupId, uniqueMembers)
+
+            if (groupPhotoBytes != null && groupPhotoBytes.isNotEmpty()) {
+                val photoDataUri = withContext(Dispatchers.IO) {
+                    encodeGroupPhotoDataUri(groupPhotoBytes)
+                }
+                runCatching {
+                    database.getReference("chats")
+                        .child(groupId)
+                        .child("groupPhotoData")
+                        .setValue(photoDataUri)
+                        .await()
+                    ProfilePhotoCache.savePhotoForUser(groupPhotoCacheKey(groupId), photoDataUri)
+                }.onFailure { error ->
+                    Log.w("GroupChatRepository", "Group created, but initial group photo upload failed.", error)
+                }
+            }
 
             Result.success(groupId)
         } catch (e: Exception) {
@@ -386,10 +427,37 @@ class GroupChatRepository {
             awaitClose { ref.removeEventListener(listener) }
         }.distinctUntilChanged()
 
+    /**
+     * Reads this member's existing group read cursor for the temporary NEW
+     * divider. The lookup is read-only; markGroupRead remains the sole writer.
+     */
+    suspend fun getGroupReadTimestamp(
+        currentUserId: String,
+        groupId: String
+    ): Long {
+        val firebaseUser = auth.currentUser
+        require(firebaseUser != null && firebaseUser.uid == currentUserId) {
+            "Authenticated user does not match group read owner."
+        }
+        require(currentUserId.isNotBlank() && groupId.isNotBlank()) {
+            "Invalid group read state."
+        }
+
+        return database.getReference("groupReads")
+            .child(currentUserId)
+            .child(groupId)
+            .get()
+            .await()
+            .getValue(Long::class.java)
+            ?.coerceAtLeast(0L)
+            ?: 0L
+    }
+
     suspend fun markGroupRead(
         currentUserId: String,
         groupId: String,
-        timestamp: Long
+        timestamp: Long,
+        sendReadReceipt: Boolean = true,
     ): Result<Unit> {
         return try {
             val firebaseUser = auth.currentUser
@@ -417,21 +485,62 @@ class GroupChatRepository {
                 )
             }
 
-            // Advance the read cursor and clear the inbox badge in one
-            // multi-location update. This avoids a second network round trip
-            // and prevents the two pieces of read state diverging.
-            database.reference.updateChildren(
-                mapOf(
-                    "groupReads/$currentUserId/$groupId" to timestamp,
-                    "chats/$groupId/groupReadCursors/$currentUserId" to timestamp,
-                    "userChats/$currentUserId/$groupId/unreadCount" to 0L
-                )
-            ).await()
+            // Clear the inbox unread badge independently first so any
+            // cursor/membership rule edge case never leaves the badge stuck.
+            runCatching {
+                database.getReference("userChats")
+                    .child(currentUserId)
+                    .child(groupId)
+                    .child("unreadCount")
+                    .setValue(0L)
+                    .await()
+            }.onFailure { error ->
+                Log.w("GroupChatRepository", "Could not clear group unreadCount for $groupId", error)
+            }
+
+            if (sendReadReceipt && timestamp > 0L) {
+                database.reference.updateChildren(
+                    mapOf(
+                        "groupReads/$currentUserId/$groupId" to timestamp,
+                        "chats/$groupId/groupReadCursors/$currentUserId" to timestamp,
+                    )
+                ).await()
+            }
 
             Result.success(Unit)
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    fun getCachedGroup(groupId: String): Group? {
+        if (groupId.isBlank()) return null
+        return groupCache[groupId]
+    }
+
+    fun getCachedGroupPhoto(groupId: String): String {
+        if (groupId.isBlank()) return ""
+        return ProfilePhotoCache.getCachedPhotoString(groupPhotoCacheKey(groupId)).orEmpty()
+    }
+
+    fun observeGroupPhoto(groupId: String): Flow<String> {
+        if (groupId.isBlank()) return flowOf("")
+        return observeGroupString(groupId, "groupPhotoData")
+            .map { photoData ->
+                val clean = photoData.trim()
+                ProfilePhotoCache.savePhotoForUser(groupPhotoCacheKey(groupId), clean)
+                clean
+            }
+            .onStart {
+                val mem = getCachedGroupPhoto(groupId)
+                if (mem.isNotBlank()) {
+                    emit(mem)
+                } else {
+                    ProfilePhotoCache.getCachedPhotoStringAsync(groupPhotoCacheKey(groupId))
+                        ?.let { emit(it) }
+                }
+            }
+            .distinctUntilChanged()
     }
 
     fun observeGroup(groupId: String): Flow<Group?> {
@@ -440,24 +549,38 @@ class GroupChatRepository {
         // Do not listen at /chats/{groupId}: that node also contains the
         // entire messages history. Separate metadata listeners prevent every
         // new message from retransmitting the group's full message subtree.
+        val membersAndPhotoFlow = combine(
+            observeGroupMembers(groupId),
+            observeGroupString(groupId, "groupPhotoData").onStart { emit("") },
+            observeGroupString(groupId, "groupPhotoUrl").onStart { emit("") }
+        ) { members, photoData, photoUrl ->
+            Triple(members, photoData, photoUrl)
+        }
+
         return combine(
             observeGroupString(groupId, "type"),
             observeGroupString(groupId, "name"),
-            observeGroupString(groupId, "createdBy"),
-            observeGroupLong(groupId, "createdAt"),
-            observeGroupMembers(groupId)
-        ) { type, name, createdBy, createdAt, members ->
+            observeGroupString(groupId, "createdBy").onStart { emit("") },
+            observeGroupLong(groupId, "createdAt").onStart { emit(0L) },
+            membersAndPhotoFlow
+        ) { type, name, createdBy, createdAt, membersAndPhoto ->
             if (type != "group") {
+                groupCache.remove(groupId)
                 null
             } else {
+                val (members, photoData, photoUrl) = membersAndPhoto
+                val effectivePhoto = photoData.ifBlank { photoUrl }
+                ProfilePhotoCache.savePhotoForUser(groupPhotoCacheKey(groupId), effectivePhoto)
                 Group(
                     chatId = groupId,
                     type = "group",
                     name = name,
                     createdBy = createdBy,
                     createdAt = createdAt,
-                    members = members
-                )
+                    members = members,
+                    groupPhotoData = photoData,
+                    groupPhotoUrl = photoUrl
+                ).also { groupCache[groupId] = it }
             }
         }.distinctUntilChanged()
     }
@@ -479,6 +602,9 @@ class GroupChatRepository {
             val ref = database.getReference("chats")
                 .child(groupId)
                 .child("cryptoMembership")
+            cryptoMembershipCache[groupId]?.let { cached ->
+                trySend(cached)
+            }
             val listener = object : com.google.firebase.database.ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
                     try {
@@ -491,6 +617,11 @@ class GroupChatRepository {
                             epoch = epoch,
                             entries = memberEntries,
                         )
+                        if (value != null) {
+                            cryptoMembershipCache[groupId] = value
+                        } else {
+                            cryptoMembershipCache.remove(groupId)
+                        }
                         trySend(value)
                     } catch (error: Exception) {
                         Log.e(
@@ -540,7 +671,6 @@ class GroupChatRepository {
                         "GroupChatRepository",
                         "Group $field listener cancelled for $groupId: ${error.message}"
                     )
-                    trySend("")
                     close()
                 }
             }
@@ -566,7 +696,6 @@ class GroupChatRepository {
                         "GroupChatRepository",
                         "Group $field listener cancelled for $groupId: ${error.message}"
                     )
-                    trySend(0L)
                     close()
                 }
             }
@@ -732,6 +861,136 @@ class GroupChatRepository {
         } catch (e: Exception) {
             Result.failure(e)
         }
+    }
+
+    suspend fun updateGroupPhoto(
+        currentUserId: String,
+        groupId: String,
+        imageBytes: ByteArray
+    ): Result<String> {
+        return try {
+            val firebaseUser = auth.currentUser
+            if (firebaseUser == null || firebaseUser.uid != currentUserId) {
+                return Result.failure(
+                    IllegalStateException("Authenticated user does not match group admin.")
+                )
+            }
+            if (groupId.isBlank() || imageBytes.isEmpty()) {
+                return Result.failure(
+                    IllegalArgumentException("Choose a valid image for the group photo.")
+                )
+            }
+
+            val group = getGroup(groupId)
+                ?: return Result.failure(IllegalArgumentException("Group does not exist."))
+
+            if (group.members[currentUserId] != "admin") {
+                return Result.failure(
+                    IllegalStateException("Only group admins can change the group photo.")
+                )
+            }
+
+            val dataUri = withContext(Dispatchers.IO) {
+                encodeGroupPhotoDataUri(imageBytes)
+            }
+
+            database.getReference("chats")
+                .child(groupId)
+                .child("groupPhotoData")
+                .setValue(dataUri)
+                .await()
+
+            ProfilePhotoCache.savePhotoForUser(groupPhotoCacheKey(groupId), dataUri)
+            Result.success(dataUri)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    suspend fun removeGroupPhoto(
+        currentUserId: String,
+        groupId: String
+    ): Result<Unit> {
+        return try {
+            val firebaseUser = auth.currentUser
+            if (firebaseUser == null || firebaseUser.uid != currentUserId) {
+                return Result.failure(
+                    IllegalStateException("Authenticated user does not match group admin.")
+                )
+            }
+            if (groupId.isBlank()) {
+                return Result.failure(IllegalArgumentException("Group does not exist."))
+            }
+
+            val group = getGroup(groupId)
+                ?: return Result.failure(IllegalArgumentException("Group does not exist."))
+
+            if (group.members[currentUserId] != "admin") {
+                return Result.failure(
+                    IllegalStateException("Only group admins can remove the group photo.")
+                )
+            }
+
+            database.getReference("chats")
+                .child(groupId)
+                .child("groupPhotoData")
+                .removeValue()
+                .await()
+
+            ProfilePhotoCache.savePhotoForUser(groupPhotoCacheKey(groupId), "")
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    private fun encodeGroupPhotoDataUri(imageBytes: ByteArray): String {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size, bounds)
+        if (
+            imageBytes.size <= GROUP_PHOTO_MAX_BYTES &&
+            bounds.outMimeType == "image/jpeg" &&
+            bounds.outWidth in 1..GROUP_PHOTO_MAX_DIMENSION &&
+            bounds.outHeight in 1..GROUP_PHOTO_MAX_DIMENSION
+        ) {
+            return GROUP_PHOTO_PREFIX + Base64.encodeToString(imageBytes, Base64.NO_WRAP)
+        }
+
+        val original = BitmapFactory.decodeByteArray(imageBytes, 0, imageBytes.size)
+            ?: throw IllegalArgumentException("Could not decode selected image.")
+
+        val maxSide = max(original.width, original.height).coerceAtLeast(1)
+        val scaled = if (maxSide > GROUP_PHOTO_MAX_DIMENSION) {
+            val scale = GROUP_PHOTO_MAX_DIMENSION.toFloat() / maxSide.toFloat()
+            val targetW = (original.width * scale).toInt().coerceAtLeast(1)
+            val targetH = (original.height * scale).toInt().coerceAtLeast(1)
+            Bitmap.createScaledBitmap(original, targetW, targetH, true).also {
+                if (it != original) original.recycle()
+            }
+        } else {
+            original
+        }
+
+        val stream = ByteArrayOutputStream()
+        var quality = GROUP_PHOTO_INITIAL_QUALITY
+        var compressed: ByteArray
+        try {
+            do {
+                stream.reset()
+                scaled.compress(Bitmap.CompressFormat.JPEG, quality, stream)
+                compressed = stream.toByteArray()
+                quality -= 8
+            } while (compressed.size > GROUP_PHOTO_MAX_BYTES && quality >= GROUP_PHOTO_MIN_QUALITY)
+        } finally {
+            scaled.recycle()
+        }
+
+        if (compressed.size > GROUP_PHOTO_MAX_BYTES) {
+            throw IllegalArgumentException("Image is too large even after compression.")
+        }
+
+        val encoded = Base64.encodeToString(compressed, Base64.NO_WRAP)
+        return GROUP_PHOTO_PREFIX + encoded
     }
 
     /*

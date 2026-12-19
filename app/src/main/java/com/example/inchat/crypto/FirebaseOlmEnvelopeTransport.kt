@@ -300,6 +300,7 @@ internal class FirebaseOlmEnvelopeTransport(
             "conversationType" to conversationType,
             "conversationId" to conversationId,
             "senderSequence" to delivery.senderSequence,
+            "createdAt" to ServerValue.TIMESTAMP,
         ) + if (delivery.groupId == null) mapOf(
             "conversationPeerUserId" to delivery.conversationPeerUserId,
         ) else if (delivery.groupId != null && delivery.membershipEpoch != null) mapOf(
@@ -440,9 +441,15 @@ internal class FirebaseOlmEnvelopeTransport(
     ): FirebaseOlmInboxItem? = runCatching {
         val deliveryId = requireNotNull(record.deliveryId)
         val fields = record.fields
-        require(fields.keys == DIRECT_INBOX_FIELDS || fields.keys == GROUP_INBOX_FIELDS ||
-            fields.keys == LEGACY_DIRECT_INBOX_FIELDS || fields.keys == LEGACY_GROUP_INBOX_FIELDS) {
+        val payloadFields = fields.keys - "createdAt"
+        require(payloadFields == DIRECT_INBOX_FIELDS || payloadFields == GROUP_INBOX_FIELDS ||
+            payloadFields == LEGACY_DIRECT_INBOX_FIELDS || payloadFields == LEGACY_GROUP_INBOX_FIELDS) {
             "Encrypted inbox item has missing or unexpected fields"
+        }
+        if ("createdAt" in fields) {
+            val createdAt = (fields["createdAt"] as? Number)?.toDouble()
+                ?: error("Encrypted inbox createdAt timestamp is invalid")
+            require(createdAt.isFinite() && createdAt >= 0.0)
         }
         val senderUid = fields["senderUid"] as? String
             ?: error("Encrypted inbox sender account is invalid")
@@ -481,7 +488,7 @@ internal class FirebaseOlmEnvelopeTransport(
         require(UID_PATTERN.matches(requireAuthenticatedUserId()))
         if (conversationType == "direct") {
             val recipientUid = requireAuthenticatedUserId()
-            require(fields.keys == DIRECT_INBOX_FIELDS || fields.keys == LEGACY_DIRECT_INBOX_FIELDS)
+            require(payloadFields == DIRECT_INBOX_FIELDS || payloadFields == LEGACY_DIRECT_INBOX_FIELDS)
             require(groupId == null && membershipEpoch == null)
             require(conversationPeerUserId != null && UID_PATTERN.matches(conversationPeerUserId))
             require(conversationPeerUserId != senderUid &&
@@ -489,7 +496,7 @@ internal class FirebaseOlmEnvelopeTransport(
             require(conversationId == OlmAuthenticatedMessagePayloadCodec.directConversationId(senderUid, conversationPeerUserId))
         } else {
             require(conversationType == "group")
-            require(fields.keys == GROUP_INBOX_FIELDS || fields.keys == LEGACY_GROUP_INBOX_FIELDS)
+            require(payloadFields == GROUP_INBOX_FIELDS || payloadFields == LEGACY_GROUP_INBOX_FIELDS)
             require(groupId != null && GROUP_PATTERN.matches(groupId))
             require(conversationId == groupId && membershipEpochNumber != null &&
                 membershipEpoch != null && membershipEpoch > 0L &&

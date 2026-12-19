@@ -99,17 +99,26 @@ export function isPublishedDevice(value, expectedDeviceId) {
 
 export function isValidEnvelopeRecord(record, expected) {
   if (!isRecord(record)) return false;
-  const expectedFields = expected.groupId ? [
+  const baseFields = expected.groupId ? [
     "conversationId", "conversationType", "envelope", "groupId",
     "membershipEpoch", "messageId", "senderDeviceId", "senderUid",
   ] : [
     "conversationId", "conversationPeerUserId", "conversationType",
     "envelope", "messageId", "senderDeviceId", "senderUid",
   ];
-  const fields = Object.keys(record).sort();
+  const fields = Object.keys(record).filter((key) => key !== "senderSequence" && key !== "createdAt").sort();
   if (
-    fields.length !== expectedFields.length ||
-    fields.some((field, index) => field !== expectedFields[index])
+    fields.length !== baseFields.length ||
+    fields.some((field, index) => field !== baseFields[index])
+  ) return false;
+
+  if (
+    Object.prototype.hasOwnProperty.call(record, "senderSequence") &&
+    (!Number.isSafeInteger(record.senderSequence) || record.senderSequence < 1)
+  ) return false;
+  if (
+    Object.prototype.hasOwnProperty.call(record, "createdAt") &&
+    (typeof record.createdAt !== "number" || !Number.isFinite(record.createdAt) || record.createdAt < 0)
   ) return false;
 
   const scopeMatches = expected.groupId

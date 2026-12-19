@@ -5,9 +5,8 @@ import android.util.Log
 import com.example.inchat.data.local.LocalChatDatabase
 import com.example.inchat.data.repository.GroupChatRepository
 import com.example.inchat.data.worker.EncryptedOlmDeliveryWorker
+import com.example.inchat.data.worker.EncryptedOlmDeviceWorkScheduler
 import com.example.inchat.data.worker.EncryptedOlmForegroundDeliveryDispatcher
-import com.example.inchat.data.worker.EncryptedOlmInboxWorker
-import com.example.inchat.data.worker.FcmTokenRegistrationWorker
 import com.google.firebase.auth.FirebaseAuth
 
 /**
@@ -190,12 +189,11 @@ internal class MegolmGroupMessageSendCoordinatorFactory(
                     "Authenticated account changed while publishing the group sender identity"
                 }
                 runCatching {
-                    EncryptedOlmInboxWorker.schedule(
+                    EncryptedOlmDeviceWorkScheduler.ensureInboxAndPushScheduledOnce(
                         context = appContext,
                         ownerUserId = owner,
-                        recipientDeviceId = bundle.deviceId,
+                        deviceId = bundle.deviceId,
                     )
-                    FcmTokenRegistrationWorker.enqueue(appContext, owner)
                 }.onFailure { error ->
                     Log.w("MegolmGroupSender", "Encrypted inbox and push registration could not be scheduled yet.", error)
                 }

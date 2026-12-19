@@ -2,44 +2,65 @@ package com.example.inchat.ui.profile
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.util.Base64
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
-import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.PhotoLibrary
-import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.outlined.DeleteOutline
+import androidx.compose.material.icons.rounded.AddAPhoto
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import com.example.inchat.ui.components.InChatExpressiveBackButton
+import com.example.inchat.ui.components.InChatLoadingIndicator
+import com.example.inchat.ui.theme.GoogleSansFlex
+import com.example.inchat.ui.theme.InChatMotion
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -47,7 +68,16 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -56,10 +86,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.util.Locale
 import kotlin.math.max
 import kotlin.math.min
 
@@ -78,7 +110,10 @@ private const val PROFILE_PHOTO_MIN_QUALITY =
 private const val CROP_GRID_DIVISIONS =
     3
 
-@OptIn(ExperimentalMaterial3Api::class)
+private const val CROP_CIRCLE_FRACTION =
+    0.84f
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun ProfilePhotoScreen(
     currentPhotoData: String,
@@ -86,9 +121,9 @@ fun ProfilePhotoScreen(
     onSavePhoto: (ByteArray) -> Unit,
     onRemovePhoto: () -> Unit,
     isSaving: Boolean = false,
-    screenTitle: String = "Profile Photo",
-    adjustmentTitle: String = "Adjust your profile photo",
-    adjustmentDescription: String = "Use the 3×3 grid to frame your photo. Pinch to zoom and drag to position.",
+    screenTitle: String = "Profile photo",
+    adjustmentTitle: String = "Frame your photo",
+    adjustmentDescription: String = "Pinch or drag to position inside the circle.",
     removeButtonText: String = "Remove"
 ) {
     val context =
@@ -104,17 +139,17 @@ fun ProfilePhotoScreen(
 
     var zoom by
     remember {
-        mutableStateOf(1f)
+        mutableFloatStateOf(1f)
     }
 
     var offsetX by
     remember {
-        mutableStateOf(0f)
+        mutableFloatStateOf(0f)
     }
 
     var offsetY by
     remember {
-        mutableStateOf(0f)
+        mutableFloatStateOf(0f)
     }
 
     var previewSize by
@@ -134,11 +169,13 @@ fun ProfilePhotoScreen(
         mutableStateOf<String?>(null)
     }
 
+    BackHandler(enabled = isSaving || isLoadingPhoto) {}
+
     val photoPickerLauncher =
         rememberLauncherForActivityResult(
             contract =
                 ActivityResultContracts
-                    .GetContent()
+                    .PickVisualMedia()
         ) { uri ->
 
             if (uri == null) {
@@ -192,6 +229,23 @@ fun ProfilePhotoScreen(
             }
         }
 
+    fun openPhotoPicker() {
+        if (!isSaving && !isLoadingPhoto) {
+            photoPickerLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+            )
+        }
+    }
+
+    fun resetFraming() {
+        zoom = 1f
+        offsetX = 0f
+        offsetY = 0f
+    }
+
+    val hasFramingChanges = selectedBitmap != null &&
+        (zoom > 1.01f || kotlin.math.abs(offsetX) > 1f || kotlin.math.abs(offsetY) > 1f)
+
     /*
      * Load the existing database photo once when the screen
      * opens. This allows the user to reposition an existing
@@ -240,657 +294,440 @@ fun ProfilePhotoScreen(
                 .background,
 
         topBar = {
-
             TopAppBar(
-
                 title = {
-
                     Text(
-
-                        text =
-                            screenTitle,
-
-                        fontWeight =
-                            FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.onSurface
+                        text = screenTitle,
+                        fontFamily = GoogleSansFlex,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface,
                     )
                 },
-
                 navigationIcon = {
-
-                    IconButton(
-
-                        onClick =
-                            onBackClick,
-
-                        enabled =
-                            !isSaving &&
-                                    !isLoadingPhoto
-                    ) {
-
-                        Icon(
-
-                            imageVector =
-                                Icons.AutoMirrored
-                                    .Filled
-                                    .ArrowBack,
-
-                            contentDescription =
-                                "Back"
-                        )
+                    InChatExpressiveBackButton(
+                        onClick = {
+                            if (!isSaving && !isLoadingPhoto) onBackClick()
+                        },
+                    )
+                },
+                actions = {
+                    if (currentPhotoData.isNotBlank() && !isSaving && !isLoadingPhoto) {
+                        IconButton(
+                            onClick = { onRemovePhoto() },
+                            shapes = IconButtonDefaults.shapes(),
+                            modifier = Modifier.padding(end = 6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.DeleteOutline,
+                                contentDescription = removeButtonText,
+                                tint = MaterialTheme.colorScheme.error,
+                            )
+                        }
                     }
-                }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    scrolledContainerColor = MaterialTheme.colorScheme.background,
+                ),
             )
         }
 
     ) { innerPadding ->
 
         Column(
-
-            modifier =
-                Modifier
-                    .fillMaxSize()
-                    .padding(
-                        innerPadding
-                    )
-                    .padding(
-                        horizontal =
-                            20.dp,
-
-                        vertical =
-                            24.dp
-                    ),
-
-            horizontalAlignment =
-                Alignment.CenterHorizontally
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
         ) {
-
-            Text(
-
-                text =
-                    adjustmentTitle,
-
-                style =
-                    MaterialTheme
-                        .typography
-                        .headlineSmall,
-
-                fontWeight =
-                    FontWeight.Medium,
-
-                color = MaterialTheme.colorScheme.onSurface,
-
-                textAlign =
-                    TextAlign.Center
-            )
-
-            Spacer(
-                modifier =
-                    Modifier.height(
-                        8.dp
-                    )
-            )
-
-            Text(
-
-                text =
-                    adjustmentDescription,
-
-                style =
-                    MaterialTheme
-                        .typography
-                        .bodyMedium,
-
-                color =
-                    MaterialTheme
-                        .colorScheme
-                        .onSurfaceVariant,
-
-                textAlign =
-                    TextAlign.Center
-            )
-
-            Spacer(
-                modifier =
-                    Modifier.height(
-                        28.dp
-                    )
-            )
-
-            Text(
-
-                text =
-                    "CROP & ADJUST",
-
-                style =
-                    MaterialTheme
-                        .typography
-                        .labelMedium,
-
-                fontWeight =
-                    FontWeight.Medium,
-
-                color =
-                    MaterialTheme
-                        .colorScheme
-                        .onSurfaceVariant
-            )
-
-            Spacer(
-                modifier =
-                    Modifier.height(
-                        10.dp
-                    )
-            )
-
             Box(
-
-                modifier =
-                    Modifier
-                        .fillMaxWidth()
-                        .weight(
-                            1f
-                        ),
-
-                contentAlignment =
-                    Alignment.Center
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentAlignment = Alignment.Center
             ) {
-
-                Box(
-
-                    modifier =
-                        Modifier
-                            .size(
-                                300.dp
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    val hasPhoto = selectedBitmap != null || currentPhotoData.isNotBlank()
+                    val isEditing = selectedBitmap != null
+                    Box(
+                        modifier = Modifier
+                            .then(
+                                if (isEditing) {
+                                    Modifier
+                                        .sizeIn(maxWidth = 340.dp, maxHeight = 340.dp)
+                                        .fillMaxWidth()
+                                        .aspectRatio(1f)
+                                        .clip(RoundedCornerShape(24.dp))
+                                        .background(Color(0xFF0E0F12))
+                                } else {
+                                    Modifier
+                                        .sizeIn(maxWidth = 260.dp, maxHeight = 260.dp)
+                                        .fillMaxWidth(0.76f)
+                                        .aspectRatio(1f)
+                                        .clip(CircleShape)
+                                        .border(
+                                            width = if (hasPhoto) 2.dp else 1.5.dp,
+                                            color = if (hasPhoto) {
+                                                MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                                            } else {
+                                                MaterialTheme.colorScheme.outlineVariant
+                                            },
+                                            shape = CircleShape
+                                        )
+                                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                }
                             )
-                            .clip(
-                                CircleShape
-                            )
-                            .border(
-                                width = 2.dp,
-                                color = MaterialTheme.colorScheme.outlineVariant,
-                                shape = CircleShape
-                            )
-                            .background(
-                                MaterialTheme
-                                    .colorScheme
-                                    .surfaceVariant
+                            .then(
+                                if (selectedBitmap == null) {
+                                    Modifier.clickable(
+                                        enabled = !isSaving && !isLoadingPhoto,
+                                        onClick = { openPhotoPicker() }
+                                    )
+                                } else {
+                                    Modifier
+                                }
                             )
                             .onSizeChanged {
-                                previewSize =
-                                    it
+                                previewSize = it
                             }
                             .pointerInput(
                                 selectedBitmap,
                                 isSaving
                             ) {
-
-                                detectTransformGestures {
-
-                                        _, pan, gestureZoom, _ ->
-
+                                detectTransformGestures { _, pan, gestureZoom, _ ->
+                                    val activeBitmap = selectedBitmap
                                     if (
-                                        selectedBitmap == null ||
+                                        activeBitmap == null ||
                                         isSaving ||
-                                        isLoadingPhoto
+                                        isLoadingPhoto ||
+                                        previewSize.width <= 0 ||
+                                        previewSize.height <= 0
                                     ) {
                                         return@detectTransformGestures
                                     }
 
-                                    zoom =
-                                        (
-                                                zoom *
-                                                        gestureZoom
-                                                )
-                                            .coerceIn(
-                                                1f,
-                                                4f
-                                            )
+                                    zoom = (zoom * gestureZoom).coerceIn(1f, 4f)
+                                    offsetX += pan.x
+                                    offsetY += pan.y
 
-                                    offsetX +=
-                                        pan.x
+                                    val vw = previewSize.width.toFloat()
+                                    val vh = previewSize.height.toFloat()
+                                    val baseScale = max(
+                                        vw / activeBitmap.width.toFloat(),
+                                        vh / activeBitmap.height.toFloat(),
+                                    )
+                                    val scaledW = activeBitmap.width * baseScale * zoom
+                                    val scaledH = activeBitmap.height * baseScale * zoom
+                                    val circleDiameter = min(vw, vh) * CROP_CIRCLE_FRACTION
 
-                                    offsetY +=
-                                        pan.y
+                                    val maxOffsetX = max(0f, (scaledW - circleDiameter) / 2f)
+                                    val maxOffsetY = max(0f, (scaledH - circleDiameter) / 2f)
 
-                                    val maxOffsetX =
-                                        max(
-                                            0f,
-                                            (
-                                                    previewSize.width *
-                                                            zoom -
-                                                            previewSize.width
-                                                    ) / 2f
-                                        )
-
-                                    val maxOffsetY =
-                                        max(
-                                            0f,
-                                            (
-                                                    previewSize.height *
-                                                            zoom -
-                                                            previewSize.height
-                                                    ) / 2f
-                                        )
-
-                                    offsetX =
-                                        offsetX.coerceIn(
-                                            -maxOffsetX,
-                                            maxOffsetX
-                                        )
-
-                                    offsetY =
-                                        offsetY.coerceIn(
-                                            -maxOffsetY,
-                                            maxOffsetY
-                                        )
+                                    offsetX = offsetX.coerceIn(-maxOffsetX, maxOffsetX)
+                                    offsetY = offsetY.coerceIn(-maxOffsetY, maxOffsetY)
                                 }
                             },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        val bitmap = selectedBitmap
 
-                    contentAlignment =
-                        Alignment.Center
-                ) {
-
-                    val bitmap =
-                        selectedBitmap
-
-                    if (bitmap != null) {
-
-                        Image(
-
-                            bitmap =
-                                bitmap.asImageBitmap(),
-
-                            contentDescription =
-                                "Profile photo preview",
-
-                            contentScale =
-                                ContentScale.Crop,
-
-                            modifier =
-                                Modifier
+                        if (bitmap != null) {
+                            Image(
+                                bitmap = bitmap.asImageBitmap(),
+                                contentDescription = "Profile photo preview",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier
                                     .fillMaxSize()
                                     .graphicsLayer {
-
-                                        scaleX =
-                                            zoom
-
-                                        scaleY =
-                                            zoom
-
-                                        translationX =
-                                            offsetX
-
-                                        translationY =
-                                            offsetY
+                                        scaleX = zoom
+                                        scaleY = zoom
+                                        translationX = offsetX
+                                        translationY = offsetY
                                     }
-                        )
-
-                    } else {
-
-                        InChatProfileAvatar(
-
-                            profilePhotoUrl =
-                                currentPhotoData,
-
-                            modifier =
-                                Modifier.fillMaxSize(),
-
-                            iconSize =
-                                96.dp,
-
-                            contentDescription =
-                                "Current profile picture"
-                        )
-                    }
-
-                    if (
-                        bitmap != null
-                    ) {
-
-                        val gridColor =
-                            MaterialTheme
-                                .colorScheme
-                                .onSurface
-                                .copy(
-                                    alpha =
-                                        0.35f
-                                )
-
-                        Canvas(
-
-                            modifier =
-                                Modifier.fillMaxSize()
-                        ) {
-
-                            val strokeWidth =
-                                1.dp.toPx()
-
-                            val verticalStep =
-                                size.width /
-                                        CROP_GRID_DIVISIONS
-
-                            val horizontalStep =
-                                size.height /
-                                        CROP_GRID_DIVISIONS
-
-                            for (
-                                index in
-                                1 until
-                                        CROP_GRID_DIVISIONS
-                            ) {
-
-                                val x =
-                                    verticalStep *
-                                            index
-
-                                drawLine(
-
-                                    color =
-                                        gridColor,
-
-                                    start =
-                                        androidx.compose.ui.geometry.Offset(
-                                            x,
-                                            0f
-                                        ),
-
-                                    end =
-                                        androidx.compose.ui.geometry.Offset(
-                                            x,
-                                            size.height
-                                        ),
-
-                                    strokeWidth =
-                                        strokeWidth
-                                )
-
-                                val y =
-                                    horizontalStep *
-                                            index
-
-                                drawLine(
-
-                                    color =
-                                        gridColor,
-
-                                    start =
-                                        androidx.compose.ui.geometry.Offset(
-                                            0f,
-                                            y
-                                        ),
-
-                                    end =
-                                        androidx.compose.ui.geometry.Offset(
-                                            size.width,
-                                            y
-                                        ),
-
-                                    strokeWidth =
-                                        strokeWidth
-                                )
-                            }
-                        }
-                    }
-
-                    if (
-                        isLoadingPhoto ||
-                        isSaving
-                    ) {
-
-                        Box(
-
-                            modifier =
-                                Modifier.fillMaxSize(),
-
-                            contentAlignment =
-                                Alignment.Center
-                        ) {
-
-                            CircularProgressIndicator()
-                        }
-                    }
-                }
-            }
-
-            Spacer(
-                modifier =
-                    Modifier.height(
-                        22.dp
-                    )
-            )
-
-            Row(
-
-                modifier =
-                    Modifier.fillMaxWidth(),
-
-                horizontalArrangement =
-                    Arrangement.spacedBy(
-                        12.dp
-                    )
-            ) {
-
-                OutlinedButton(
-
-                    onClick = {
-
-                        if (
-                            !isSaving &&
-                            !isLoadingPhoto
-                        ) {
-
-                            photoPickerLauncher
-                                .launch(
-                                    "image/*"
-                                )
-                        }
-                    },
-
-                    enabled =
-                        !isSaving &&
-                                !isLoadingPhoto,
-
-                    modifier =
-                        Modifier.weight(
-                            1f
-                        )
-                ) {
-
-                    Icon(
-
-                        imageVector =
-                            Icons.Default.PhotoLibrary,
-
-                        contentDescription =
-                            null
-                    )
-
-                    Spacer(
-                        modifier =
-                            Modifier.width(
-                                8.dp
                             )
-                    )
-
-                    Text(
-                        text =
-                            "Choose Photo"
-                    )
-                }
-
-                OutlinedButton(
-
-                    onClick = {
-
-                        if (
-                            !isSaving
-                        ) {
-                            onRemovePhoto()
-                        }
-                    },
-
-                    enabled =
-                        !isSaving &&
-                                currentPhotoData.isNotBlank(),
-
-                    modifier =
-                        Modifier.weight(
-                            1f
-                        )
-                ) {
-
-                    Icon(
-
-                        imageVector =
-                            Icons.Default.Delete,
-
-                        contentDescription =
-                            null
-                    )
-
-                    Spacer(
-                        modifier =
-                            Modifier.width(
-                                8.dp
+                        } else if (currentPhotoData.isNotBlank()) {
+                            InChatProfileAvatar(
+                                profilePhotoUrl = currentPhotoData,
+                                modifier = Modifier.fillMaxSize(),
+                                iconSize = 84.dp,
+                                contentDescription = "Current profile picture"
                             )
-                    )
-
-                    Text(
-                        text =
-                            removeButtonText
-                    )
-                }
-            }
-
-            Spacer(
-                modifier =
-                    Modifier.height(
-                        12.dp
-                    )
-            )
-
-            Button(
-
-                onClick = {
-
-                    val bitmap =
-                        selectedBitmap
-                            ?: return@Button
-
-                    if (
-                        previewSize.width <= 0 ||
-                        previewSize.height <= 0
-                    ) {
-
-                        errorMessage =
-                            "Could not prepare the photo."
-
-                        return@Button
-                    }
-
-                    scope.launch {
-
-                        val croppedBytes =
-                            withContext(
-                                Dispatchers.Default
-                            ) {
-
-                                cropAndCompressProfilePhoto(
-                                    bitmap =
-                                        bitmap,
-
-                                    previewSize =
-                                        previewSize,
-
-                                    zoom =
-                                        zoom,
-
-                                    offsetX =
-                                        offsetX,
-
-                                    offsetY =
-                                        offsetY
-                                )
-                            }
-
-                        if (
-                            croppedBytes == null
-                        ) {
-
-                            errorMessage =
-                                "Could not compress the photo. Please try another image."
-
                         } else {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
+                                modifier = Modifier.padding(20.dp),
+                            ) {
+                                Surface(
+                                    modifier = Modifier.size(64.dp),
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.primaryContainer,
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.AddAPhoto,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(28.dp),
+                                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "Add photo",
+                                    style = MaterialTheme.typography.titleMedium.copy(
+                                        fontFamily = GoogleSansFlex,
+                                        fontWeight = FontWeight.SemiBold,
+                                    ),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    textAlign = TextAlign.Center,
+                                )
+                            }
+                        }
 
-                            errorMessage =
-                                null
+                        if (bitmap != null) {
+                            val gridColor = Color.White.copy(alpha = 0.24f)
+                            val ringColor = Color.White.copy(alpha = 0.88f)
+                            val scrimColor = Color.Black.copy(alpha = 0.56f)
 
-                            onSavePhoto(
-                                croppedBytes
-                            )
+                            Canvas(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .graphicsLayer {
+                                        compositingStrategy = CompositingStrategy.Offscreen
+                                    }
+                            ) {
+                                val diameter = size.minDimension * CROP_CIRCLE_FRACTION
+                                val radius = diameter / 2f
+                                val circleLeft = (size.width - diameter) / 2f
+                                val circleTop = (size.height - diameter) / 2f
+
+                                // Dim outer area and punch a clean circular cutout
+                                drawRect(color = scrimColor)
+                                drawCircle(
+                                    color = Color.Transparent,
+                                    radius = radius,
+                                    center = center,
+                                    blendMode = BlendMode.Clear,
+                                )
+
+                                // Rule-of-thirds grid clipped inside the circular cutout
+                                val circlePath = Path().apply {
+                                    addOval(
+                                        Rect(
+                                            offset = Offset(circleLeft, circleTop),
+                                            size = Size(diameter, diameter),
+                                        )
+                                    )
+                                }
+                                clipPath(circlePath) {
+                                    val gridStroke = 0.9.dp.toPx()
+                                    val step = diameter / CROP_GRID_DIVISIONS
+                                    for (index in 1 until CROP_GRID_DIVISIONS) {
+                                        val x = circleLeft + step * index
+                                        drawLine(
+                                            color = gridColor,
+                                            start = Offset(x, circleTop),
+                                            end = Offset(x, circleTop + diameter),
+                                            strokeWidth = gridStroke,
+                                        )
+                                        val y = circleTop + step * index
+                                        drawLine(
+                                            color = gridColor,
+                                            start = Offset(circleLeft, y),
+                                            end = Offset(circleLeft + diameter, y),
+                                            strokeWidth = gridStroke,
+                                        )
+                                    }
+                                }
+
+                                // Crisp circular crop ring
+                                drawCircle(
+                                    color = ringColor,
+                                    radius = radius,
+                                    center = center,
+                                    style = Stroke(width = 1.5.dp.toPx()),
+                                )
+                            }
+                        }
+
+                        if (isLoadingPhoto || isSaving) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.45f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                InChatLoadingIndicator(size = 38.dp)
+                            }
                         }
                     }
-                },
 
-                enabled =
-                    selectedBitmap != null &&
-                            !isSaving &&
-                            !isLoadingPhoto,
+                    if (selectedBitmap != null) {
+                        Spacer(Modifier.height(16.dp))
 
-                modifier =
-                    Modifier.fillMaxWidth()
-            ) {
-
-                Icon(
-
-                    imageVector =
-                        Icons.Default.Save,
-
-                    contentDescription =
-                        null
-                )
-
-                Spacer(
-                    modifier =
-                        Modifier.width(
-                            8.dp
-                        )
-                )
-
-                Text(
-                    text =
-                        "Crop & Save"
-                )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Text(
+                                text = "Pinch or drag to adjust",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center,
+                            )
+                            AnimatedVisibility(
+                                visible = hasFramingChanges && !isSaving && !isLoadingPhoto,
+                                enter = fadeIn(animationSpec = InChatMotion.effects(140)),
+                                exit = fadeOut(animationSpec = InChatMotion.effects(110)),
+                            ) {
+                                TextButton(
+                                    onClick = { resetFraming() },
+                                    shapes = ButtonDefaults.shapes(),
+                                    modifier = Modifier.padding(start = 6.dp),
+                                ) {
+                                    Text(
+                                        text = "Reset",
+                                        style = MaterialTheme.typography.labelLarge.copy(
+                                            fontFamily = GoogleSansFlex,
+                                            fontWeight = FontWeight.SemiBold,
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             errorMessage?.let { message ->
+                Spacer(modifier = Modifier.height(12.dp))
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.errorContainer,
+                ) {
+                    Text(
+                        text = message,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        color = MaterialTheme.colorScheme.onErrorContainer,
+                        style = MaterialTheme.typography.bodySmall,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
 
-                Spacer(
-                    modifier =
-                        Modifier.height(
-                            10.dp
+            Spacer(modifier = Modifier.height(16.dp))
+
+            if (selectedBitmap == null && currentPhotoData.isBlank()) {
+                Button(
+                    onClick = { openPhotoPicker() },
+                    enabled = !isSaving && !isLoadingPhoto,
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.PhotoLibrary,
+                        contentDescription = null,
+                        modifier = Modifier.size(19.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Choose photo",
+                        style = MaterialTheme.typography.labelLarge.copy(
+                            fontFamily = GoogleSansFlex,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
+                    )
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    FilledTonalButton(
+                        onClick = { openPhotoPicker() },
+                        enabled = !isSaving && !isLoadingPhoto,
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(52.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PhotoLibrary,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
                         )
-                )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "Change",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontFamily = GoogleSansFlex,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        )
+                    }
 
-                Text(
+                    Button(
+                        onClick = {
+                            val bitmap = selectedBitmap ?: return@Button
 
-                    text =
-                        message,
+                            if (previewSize.width <= 0 || previewSize.height <= 0) {
+                                errorMessage = "Could not prepare the photo."
+                                return@Button
+                            }
 
-                    color =
-                        MaterialTheme
-                            .colorScheme
-                            .error,
+                            scope.launch {
+                                val croppedBytes = withContext(Dispatchers.Default) {
+                                    cropAndCompressProfilePhoto(
+                                        bitmap = bitmap,
+                                        previewSize = previewSize,
+                                        zoom = zoom,
+                                        offsetX = offsetX,
+                                        offsetY = offsetY
+                                    )
+                                }
 
-                    style =
-                        MaterialTheme
-                            .typography
-                            .bodySmall,
-
-                    textAlign =
-                        TextAlign.Center
-                )
+                                if (croppedBytes == null) {
+                                    errorMessage = "Could not compress the photo. Please try another image."
+                                } else {
+                                    errorMessage = null
+                                    onSavePhoto(croppedBytes)
+                                }
+                            }
+                        },
+                        enabled = selectedBitmap != null && !isSaving && !isLoadingPhoto,
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier
+                            .weight(1.3f)
+                            .height(52.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            modifier = Modifier.size(19.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = if (isSaving) "Saving…" else "Save",
+                            style = MaterialTheme.typography.labelLarge.copy(
+                                fontFamily = GoogleSansFlex,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold,
+                            ),
+                        )
+                    }
+                }
             }
         }
     }
@@ -964,26 +801,59 @@ private fun decodeSelectedBitmap(
                 Bitmap.Config.ARGB_8888
         }
 
-    return try {
-
+    val decoded = try {
         contentResolver
-            .openInputStream(
-                uri
-            )
+            .openInputStream(uri)
             ?.use { inputStream ->
-
                 BitmapFactory.decodeStream(
                     inputStream,
                     null,
                     options
                 )
             }
-
-    } catch (
-        _: Exception
-    ) {
-
+    } catch (_: Exception) {
         null
+    } ?: return null
+
+    val orientation = try {
+        contentResolver
+            .openInputStream(uri)
+            ?.use { inputStream ->
+                ExifInterface(inputStream).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            } ?: ExifInterface.ORIENTATION_NORMAL
+    } catch (_: Exception) {
+        ExifInterface.ORIENTATION_NORMAL
+    }
+
+    val matrix = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.preScale(-1f, 1f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.preScale(1f, -1f)
+        else -> return decoded
+    }
+
+    return try {
+        val rotated = Bitmap.createBitmap(
+            decoded,
+            0,
+            0,
+            decoded.width,
+            decoded.height,
+            matrix,
+            true
+        )
+        if (rotated !== decoded) {
+            decoded.recycle()
+        }
+        rotated
+    } catch (_: Exception) {
+        decoded
     }
 }
 
@@ -1121,9 +991,27 @@ private fun cropAndCompressProfilePhoto(
                 ) / 2f +
                 offsetY
 
+    val circleDiameter =
+        min(
+            viewportWidth,
+            viewportHeight
+        ) * CROP_CIRCLE_FRACTION
+
+    val cutoutLeft =
+        (
+                viewportWidth -
+                        circleDiameter
+                ) / 2f
+
+    val cutoutTop =
+        (
+                viewportHeight -
+                        circleDiameter
+                ) / 2f
+
     val cropLeft =
         (
-                -imageLeft /
+                (cutoutLeft - imageLeft) /
                         scale
                 )
             .coerceIn(
@@ -1133,7 +1021,7 @@ private fun cropAndCompressProfilePhoto(
 
     val cropTop =
         (
-                -imageTop /
+                (cutoutTop - imageTop) /
                         scale
                 )
             .coerceIn(
@@ -1143,7 +1031,7 @@ private fun cropAndCompressProfilePhoto(
 
     val cropWidth =
         min(
-            viewportWidth /
+            circleDiameter /
                     scale,
 
             bitmap.width -
@@ -1152,7 +1040,7 @@ private fun cropAndCompressProfilePhoto(
 
     val cropHeight =
         min(
-            viewportHeight /
+            circleDiameter /
                     scale,
 
             bitmap.height -
@@ -1239,6 +1127,10 @@ private fun cropAndCompressProfilePhoto(
 
             true
         )
+
+    if (outputBitmap !== croppedBitmap) {
+        croppedBitmap.recycle()
+    }
 
     var quality =
         PROFILE_PHOTO_INITIAL_QUALITY

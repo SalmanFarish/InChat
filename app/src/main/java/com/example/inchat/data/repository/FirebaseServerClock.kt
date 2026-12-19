@@ -23,6 +23,9 @@ object FirebaseServerClock {
     @Volatile
     private var serverTimeOffsetMillis = 0L
 
+    @Volatile
+    private var hasSynced = false
+
     private var offsetListener: ValueEventListener? = null
 
     @Synchronized
@@ -41,6 +44,7 @@ object FirebaseServerClock {
                         (snapshot.value as? Number)
                             ?.toLong()
                             ?: 0L
+                    hasSynced = true
                 }
 
                 override fun onCancelled(
@@ -68,7 +72,10 @@ object FirebaseServerClock {
 
         offsetListener = null
         serverTimeOffsetMillis = 0L
+        hasSynced = false
     }
+
+    fun isSynced(): Boolean = hasSynced
 
     fun now(): Long =
         System.currentTimeMillis() +

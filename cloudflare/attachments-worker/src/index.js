@@ -6,14 +6,31 @@ import {
   ensureGroupCryptoMembershipSnapshotWithEtag,
 } from "./group-crypto-membership.js";
 import { processEncryptedOlmAcknowledgementPush, processEncryptedOlmPush } from "./olm-push.js";
+import { purgeExpiredFirebaseOlmInbox } from "./olm-inbox-expiry.js";
+import { purgeExpiredChatMessages } from "./chat-message-expiry.js";
 import { processOlmMailboxRequest, OlmDeviceMailboxDurableObject } from "./olm-mailbox.js";
 export { OlmDeviceMailboxDurableObject };
-import { syncEncryptedDirectPreview } from "./encrypted-direct-preview.js";
+import { processMediaRequest, MediaStorageDurableObject } from "./media-storage.js";
+export { MediaStorageDurableObject };
+import {
+  syncEncryptedDirectPreview,
+  readWithEtag,
+  putWithEtag,
+} from "./encrypted-direct-preview.js";
 import { syncEncryptedGroupPreview } from "./encrypted-group-preview.js";
 import { isCurrentGroupTopicSubscription } from "./group-topic-subscription.js";
 import { previousGroupNotificationToken } from "./group-topic-subscription.js";
 import { cleanupGroupNotificationTokens } from "./group-topic-subscription.js";
 import { submitUserReport } from "./user-reports.js";
+import {
+  handleAssetLinksRequest,
+  handlePasskeyDelete,
+  handlePasskeyList,
+  handlePasskeyLoginOptions,
+  handlePasskeyLoginVerify,
+  handlePasskeyRegisterOptions,
+  handlePasskeyRegisterVerify,
+} from "./passkeys.js";
 import {
   PayloadTooLargeError,
   readRequestTextLimited,
@@ -1618,7 +1635,21 @@ export async function cleanupAccountGroupsForDeletion(env, uid, adminAuth) {
     ["olmPushDispatch/" + uid]: null,
     ["sasVerificationInbox/" + uid]: null,
     ["deviceTransferInbox/" + uid]: null,
+    ["passkeys/byUser/" + uid]: null,
   };
+
+  const userPasskeys = await adminDatabaseRequest(
+    env,
+    adminAuth.token,
+    "passkeys/byUser/" + encodeURIComponent(uid),
+  ).catch(() => null);
+  if (userPasskeys && typeof userPasskeys === "object") {
+    for (const credId of Object.keys(userPasskeys)) {
+      if (/^[A-Za-z0-9_-]{8,512}$/.test(credId)) {
+        finalUpdates["passkeys/byCredentialId/" + credId] = null;
+      }
+    }
+  }
 
   for (const chatId of Object.keys(remainingInbox || {})) {
     try {
@@ -2304,6 +2335,18 @@ async function enforceEncryptedOlmPushAccountRateLimit(env, uid) {
   return null;
 }
 
+async function enforceOptionalUidRateLimit(limiter, key, errorMessage) {
+  if (!limiter) return null;
+  const limit = await limiter.limit({ key });
+  if (!limit.success) {
+    return json({
+      error: errorMessage,
+      retryable: true,
+    }, 429);
+  }
+  return null;
+}
+
 export default {
   async fetch(request, env) {
     try {
@@ -2369,6 +2412,35 @@ export default {
       }
 
       if (
+        request.method === "GET" &&
+        url.pathname === "/.well-known/assetlinks.json"
+      ) {
+        return handleAssetLinksRequest(env);
+      }
+
+      if (
+        request.method === "POST" &&
+        url.pathname === "/v1/auth/login-with-username"
+      ) {
+        return processUsernameLoginRequest(request, env);
+      }
+
+      if (
+        request.method === "POST" &&
+        url.pathname === "/v1/auth/passkey/login/options"
+      ) {
+        return handlePasskeyLoginOptions(request, env);
+      }
+
+      if (
+        request.method === "POST" &&
+        url.pathname === "/v1/auth/passkey/login/verify"
+      ) {
+        const adminAuth = await getFirebaseAdminToken(env);
+        return handlePasskeyLoginVerify(request, env, adminAuth, adminDatabaseRequest);
+      }
+
+      if (
         request.method === "POST" &&
         url.pathname === "/v1/olm/notify-ack"
       ) {
@@ -2428,10 +2500,8 @@ export default {
       }
 
       const isOlmMailboxRequest = url.pathname.startsWith("/v1/olm/mailbox/");
-      if (isOlmMailboxRequest) {
-        const ipLimitResponse = await enforceEncryptedOlmPushIpRateLimit(request, env);
-        if (ipLimitResponse) return ipLimitResponse;
-      }
+      const ipLimitResponse = await enforceEncryptedOlmPushIpRateLimit(request, env);
+      if (ipLimitResponse) return ipLimitResponse;
 
       const user = await authenticate(getBearer(request), env);
 
@@ -2453,6 +2523,48 @@ export default {
 
       if (
         request.method === "POST" &&
+        url.pathname === "/v1/events/direct-e2ee-notify"
+      ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.EVENT_NOTIFY_UID_LIMITER,
+          "direct-notify:" + user.uid,
+          "Too many notification requests. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
+        const adminAuth = await getFirebaseAdminToken(env);
+        return processDirectE2eeNotifyRequest(request, env, user.uid, adminAuth);
+      }
+
+      if (
+        request.method === "POST" &&
+        url.pathname === "/v1/events/direct-e2ee-delete"
+      ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.EVENT_NOTIFY_UID_LIMITER,
+          "direct-delete:" + user.uid,
+          "Too many notification requests. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
+        const adminAuth = await getFirebaseAdminToken(env);
+        return processDirectE2eeDeleteNotifyRequest(request, env, user.uid, adminAuth);
+      }
+
+      if (
+        request.method === "POST" &&
+        url.pathname === "/v1/calls/notify"
+      ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.CALL_NOTIFY_UID_LIMITER,
+          "call-notify:" + user.uid,
+          "Too many call notification attempts. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
+        const adminAuth = await getFirebaseAdminToken(env);
+        return processIncomingCallNotifyRequest(request, env, user.uid, adminAuth);
+      }
+
+      if (
+        request.method === "POST" &&
         url.pathname === "/v1/events/message"
       ) {
         return json({
@@ -2464,6 +2576,12 @@ export default {
         request.method === "POST" &&
         url.pathname === "/v1/events/encrypted-direct-preview"
       ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.EVENT_NOTIFY_UID_LIMITER,
+          "preview:" + user.uid,
+          "Too many preview updates. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
         const adminAuth = await getFirebaseAdminToken(env);
         let body;
         try {
@@ -2493,6 +2611,12 @@ export default {
         request.method === "POST" &&
         url.pathname === "/v1/events/encrypted-group-preview"
       ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.EVENT_NOTIFY_UID_LIMITER,
+          "preview:" + user.uid,
+          "Too many preview updates. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
         const adminAuth = await getFirebaseAdminToken(env);
         let body;
         try {
@@ -2522,6 +2646,12 @@ export default {
         request.method === "POST" &&
         url.pathname === "/v1/groups/manage-members"
       ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.GROUP_MUTATION_UID_LIMITER,
+          "group-mut:" + user.uid,
+          "Too many group changes. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
         const adminAuth = await getFirebaseAdminToken(env);
         return manageGroupMembership(request, env, user.uid, adminAuth);
       }
@@ -2530,6 +2660,12 @@ export default {
         request.method === "POST" &&
         url.pathname === "/v1/groups/crypto-membership"
       ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.GROUP_MUTATION_UID_LIMITER,
+          "group-mut:" + user.uid,
+          "Too many group changes. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
         const adminAuth = await getFirebaseAdminToken(env);
         return initializeGroupCryptoMembership(request, env, user.uid, adminAuth);
       }
@@ -2538,6 +2674,12 @@ export default {
         request.method === "POST" &&
         url.pathname === "/v1/groups/topic"
       ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.GROUP_MUTATION_UID_LIMITER,
+          "group-mut:" + user.uid,
+          "Too many group topic updates. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
         const adminAuth = await getFirebaseAdminToken(env);
         return updateGroupTopic(request, env, user.uid, adminAuth);
       }
@@ -2546,14 +2688,83 @@ export default {
         request.method === "POST" &&
         url.pathname === "/v1/account/group-cleanup"
       ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.GROUP_MUTATION_UID_LIMITER,
+          "account-cleanup:" + user.uid,
+          "Too many account cleanup attempts. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
         const adminAuth = await getFirebaseAdminToken(env);
         return cleanupAccountGroupsForDeletion(env, user.uid, adminAuth);
       }
 
       if (
         request.method === "POST" &&
+        url.pathname === "/v1/auth/passkey/register/options"
+      ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.GROUP_MUTATION_UID_LIMITER,
+          "passkey:" + user.uid,
+          "Too many passkey requests. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
+        const adminAuth = await getFirebaseAdminToken(env);
+        return handlePasskeyRegisterOptions(request, env, user, adminAuth, adminDatabaseRequest);
+      }
+
+      if (
+        request.method === "POST" &&
+        url.pathname === "/v1/auth/passkey/register/verify"
+      ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.GROUP_MUTATION_UID_LIMITER,
+          "passkey:" + user.uid,
+          "Too many passkey requests. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
+        const adminAuth = await getFirebaseAdminToken(env);
+        return handlePasskeyRegisterVerify(request, env, user, adminAuth, adminDatabaseRequest);
+      }
+
+      if (
+        request.method === "GET" &&
+        url.pathname === "/v1/auth/passkeys"
+      ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.EVENT_NOTIFY_UID_LIMITER,
+          "passkey-list:" + user.uid,
+          "Too many passkey requests. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
+        const adminAuth = await getFirebaseAdminToken(env);
+        return handlePasskeyList(env, user, adminAuth, adminDatabaseRequest);
+      }
+
+      if (
+        request.method === "DELETE" &&
+        url.pathname.startsWith("/v1/auth/passkeys/")
+      ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.GROUP_MUTATION_UID_LIMITER,
+          "passkey:" + user.uid,
+          "Too many passkey requests. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
+        const credId = decodeURIComponent(url.pathname.slice("/v1/auth/passkeys/".length));
+        const adminAuth = await getFirebaseAdminToken(env);
+        return handlePasskeyDelete(env, user, credId, adminAuth, adminDatabaseRequest);
+      }
+
+      if (
+        request.method === "POST" &&
         url.pathname === "/v1/events/preview"
       ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.EVENT_NOTIFY_UID_LIMITER,
+          "preview:" + user.uid,
+          "Too many preview updates. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
         const adminAuth = await getFirebaseAdminToken(env);
         return processPreviewEvent(request, env, user.uid, adminAuth);
       }
@@ -2562,12 +2773,28 @@ export default {
         request.method === "POST" &&
         url.pathname === "/v1/notifications/personal-topic"
       ) {
+        const limitResponse = await enforceOptionalUidRateLimit(
+          env.GROUP_MUTATION_UID_LIMITER,
+          "group-mut:" + user.uid,
+          "Too many notification topic updates. Please wait and try again.",
+        );
+        if (limitResponse) return limitResponse;
         const adminAuth = await getFirebaseAdminToken(env);
         return clearPersonalNotificationTopic(
           env,
           user.uid,
           adminAuth,
         );
+      }
+
+      if (
+        url.pathname === "/v1/media" ||
+        url.pathname.startsWith("/v1/media/")
+      ) {
+        return processMediaRequest(request, env, user, url, {
+          getFirebaseAdminToken,
+          adminDatabaseRequest,
+        });
       }
 
       const match = url.pathname.match(
@@ -2601,4 +2828,514 @@ export default {
       return json({ error: "Attachment service error." }, 500);
     }
   },
+
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil((async () => {
+      try {
+        const adminAuth = await getFirebaseAdminToken(env);
+        const [olmResult, chatResult] = await Promise.all([
+          purgeExpiredFirebaseOlmInbox({
+            env,
+            adminToken: adminAuth.token,
+            adminDatabaseRequest,
+          }),
+          purgeExpiredChatMessages({
+            env,
+            adminToken: adminAuth.token,
+            adminDatabaseRequest,
+          }),
+        ]);
+        console.log("Scheduled Firebase expiry cleanup completed", { olmResult, chatResult });
+      } catch (error) {
+        console.error("Scheduled Firebase expiry cleanup failed", error);
+      }
+    })());
+  },
 };
+
+async function processDirectE2eeNotifyRequest(request, env, senderUid, adminAuth) {
+  let body;
+  try {
+    body = await request.json();
+  } catch (_) {
+    return json({ error: "Invalid notification request." }, 400);
+  }
+  const chatId = typeof body?.chatId === "string" ? body.chatId.trim() : "";
+  const messageId = typeof body?.messageId === "string" ? body.messageId.trim() : "";
+  if (!/^[A-Za-z0-9_-]{3,257}$/.test(chatId) || !/^[A-Za-z0-9_-]{1,128}$/.test(messageId)) {
+    return json({ error: "Invalid chatId or messageId." }, 400);
+  }
+
+  const [chat, senderProfile] = await Promise.all([
+    loadChatMetadata(adminDatabaseRequest, env, adminAuth.token, chatId),
+    adminDatabaseRequest(
+      env,
+      adminAuth.token,
+      `users/${encodeURIComponent(senderUid)}`,
+    ).catch(() => null),
+  ]);
+  if (!chat) {
+    return json({ error: "Chat not found." }, 404);
+  }
+
+  const isGroup = chat.type === "group";
+  let recipientUids = [];
+  if (isGroup) {
+    const members = chat.members && typeof chat.members === "object" ? chat.members : {};
+    if (!Object.prototype.hasOwnProperty.call(members, senderUid)) {
+      return json({ error: "Forbidden." }, 403);
+    }
+    recipientUids = Object.keys(members).filter((uid) => uid !== senderUid);
+  } else {
+    if (chat.participantA !== senderUid && chat.participantB !== senderUid) {
+      return json({ error: "Forbidden." }, 403);
+    }
+    const peerUid = chat.participantA === senderUid ? chat.participantB : chat.participantA;
+    if (peerUid) recipientUids = [peerUid];
+  }
+
+  const nowMillis = Date.now();
+  let sentCount = 0;
+  const fcmErrors = [];
+
+  // Best-effort sender username/displayName lookup for inbox summaries
+  let senderName = "InChat user";
+  if (senderProfile && typeof senderProfile === "object") {
+    const candidate = (
+      typeof senderProfile.displayName === "string" && senderProfile.displayName.trim()
+        ? senderProfile.displayName.trim()
+        : (typeof senderProfile.username === "string" ? senderProfile.username.trim() : "")
+    );
+    if (candidate) senderName = candidate.slice(0, 20);
+  }
+
+  await Promise.all(recipientUids.map(async (recipientUid) => {
+    const updateInboxPromise = (async () => {
+      try {
+        const inboxPath = `userChats/${recipientUid}/${chatId}`;
+        const snapshot = await readWithEtag(env, adminAuth.token, inboxPath, fetch);
+        const existing = snapshot.value && typeof snapshot.value === "object" && !Array.isArray(snapshot.value)
+          ? snapshot.value
+          : null;
+        if (existing) {
+          const currentUnread = Number(existing.unreadCount || 0);
+          const nextInbox = {
+            ...existing,
+            lastMessage: "Encrypted message",
+            lastTimestamp: nowMillis,
+            lastSenderId: senderUid,
+            ...(isGroup ? {
+              lastSenderNickname: senderName,
+              groupPhotoUrl: typeof existing.groupPhotoUrl === "string" ? existing.groupPhotoUrl : "",
+            } : {}),
+            unreadCount: Number.isFinite(currentUnread) ? Math.max(0, Math.trunc(currentUnread)) + 1 : 1,
+          };
+          await putWithEtag(env, adminAuth.token, inboxPath, snapshot.etag, nextInbox, fetch);
+        } else if (isGroup) {
+          const memberCount = chat.members && typeof chat.members === "object"
+            ? Object.keys(chat.members).length
+            : 2;
+          const nextInbox = {
+            chatId,
+            chatType: "group",
+            groupName: (typeof chat.name === "string" && chat.name.trim()) ? chat.name.trim().slice(0, 50) : "Group",
+            groupPhotoUrl: "",
+            memberCount: Math.max(2, memberCount),
+            lastMessage: "Encrypted message",
+            lastTimestamp: nowMillis,
+            lastSenderId: senderUid,
+            lastSenderNickname: senderName,
+            unreadCount: 1,
+          };
+          await putWithEtag(env, adminAuth.token, inboxPath, snapshot.etag, nextInbox, fetch);
+        } else {
+          const nextInbox = {
+            chatId,
+            otherUserId: senderUid,
+            otherUsername: senderName,
+            lastMessage: "Encrypted message",
+            lastTimestamp: nowMillis,
+            lastSenderId: senderUid,
+            unreadCount: 1,
+          };
+          await putWithEtag(env, adminAuth.token, inboxPath, snapshot.etag, nextInbox, fetch);
+        }
+      } catch (_) {
+        // Never block push notification delivery on inbox summary update
+      }
+    })();
+
+    const sendFcmPromise = (async () => {
+      let priv = null;
+      try {
+        priv = await adminDatabaseRequest(
+          env,
+          adminAuth.token,
+          `privateUsers/${encodeURIComponent(recipientUid)}`,
+        );
+      } catch (_) {
+        priv = null;
+      }
+      if (!priv || typeof priv !== "object") return;
+
+      const tokens = new Set();
+      if (typeof priv.fcmToken === "string" && priv.fcmToken.trim()) {
+        tokens.add(priv.fcmToken.trim());
+      }
+      if (priv.olmDeviceFcmTokens && typeof priv.olmDeviceFcmTokens === "object") {
+        for (const tok of Object.values(priv.olmDeviceFcmTokens)) {
+          if (typeof tok === "string" && tok.trim()) tokens.add(tok.trim());
+        }
+      }
+
+      await Promise.all(Array.from(tokens).map(async (token) => {
+        const fcmRes = await fetch(
+          `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(adminAuth.projectId)}/messages:send`,
+          {
+            method: "POST",
+            headers: {
+              "Authorization": `Bearer ${adminAuth.token}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              message: {
+                token,
+                data: {
+                  type: isGroup ? "encrypted_group_message" : "encrypted_message",
+                  chatId,
+                  messageId,
+                  senderId: senderUid,
+                  recipientUserId: recipientUid,
+                },
+                android: {
+                  priority: "high",
+                  ttl: "86400s",
+                },
+              },
+            }),
+          },
+        );
+        if (fcmRes.ok) {
+          sentCount += 1;
+        } else {
+          const errText = await fcmRes.text().catch(() => "");
+          fcmErrors.push({ status: fcmRes.status, detail: errText.slice(0, 120) });
+        }
+      }));
+    })();
+
+    await Promise.all([updateInboxPromise, sendFcmPromise]);
+  }));
+
+  return json({ success: true, sentCount, fcmErrors });
+}
+
+async function processDirectE2eeDeleteNotifyRequest(request, env, senderUid, adminAuth) {
+  let body;
+  try {
+    body = await request.json();
+  } catch (_) {
+    return json({ error: "Invalid deletion notification request." }, 400);
+  }
+  const chatId = typeof body?.chatId === "string" ? body.chatId.trim() : "";
+  const messageId = typeof body?.messageId === "string" ? body.messageId.trim() : "";
+  if (!/^[A-Za-z0-9_-]{3,257}$/.test(chatId) || !/^[A-Za-z0-9_-]{1,128}$/.test(messageId)) {
+    return json({ error: "Invalid chatId or messageId." }, 400);
+  }
+
+  const [chat, msg] = await Promise.all([
+    loadChatMetadata(adminDatabaseRequest, env, adminAuth.token, chatId),
+    adminDatabaseRequest(
+      env,
+      adminAuth.token,
+      `chats/${encodeURIComponent(chatId)}/messages/${encodeURIComponent(messageId)}`,
+    ).catch(() => null),
+  ]);
+  if (!chat) {
+    return json({ error: "Chat not found." }, 404);
+  }
+
+  const isGroup = chat.type === "group";
+  let recipientUids = [];
+  if (isGroup) {
+    const members = chat.members && typeof chat.members === "object" ? chat.members : {};
+    if (!Object.prototype.hasOwnProperty.call(members, senderUid)) {
+      return json({ error: "Forbidden." }, 403);
+    }
+    recipientUids = Object.keys(members).filter((uid) => uid !== senderUid);
+  } else {
+    if (chat.participantA !== senderUid && chat.participantB !== senderUid) {
+      return json({ error: "Forbidden." }, 403);
+    }
+    const peerUid = chat.participantA === senderUid ? chat.participantB : chat.participantA;
+    if (peerUid) recipientUids = [peerUid];
+  }
+
+  if (!msg || typeof msg !== "object" || msg.deleted !== true) {
+    return json({ error: "Message is not deleted." }, 409);
+  }
+
+  let sentCount = 0;
+  await Promise.all(recipientUids.map(async (recipientUid) => {
+    let priv = null;
+    try {
+      priv = await adminDatabaseRequest(
+        env,
+        adminAuth.token,
+        `privateUsers/${encodeURIComponent(recipientUid)}`,
+      );
+    } catch (_) {
+      priv = null;
+    }
+    if (!priv || typeof priv !== "object") return;
+
+    const tokens = new Set();
+    if (typeof priv.fcmToken === "string" && priv.fcmToken.trim()) {
+      tokens.add(priv.fcmToken.trim());
+    }
+    if (priv.olmDeviceFcmTokens && typeof priv.olmDeviceFcmTokens === "object") {
+      for (const tok of Object.values(priv.olmDeviceFcmTokens)) {
+        if (typeof tok === "string" && tok.trim()) tokens.add(tok.trim());
+      }
+    }
+
+    await Promise.all(Array.from(tokens).map(async (token) => {
+      const fcmRes = await fetch(
+        `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(adminAuth.projectId)}/messages:send`,
+        {
+          method: "POST",
+          headers: {
+            "Authorization": `Bearer ${adminAuth.token}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            message: {
+              token,
+              data: {
+                type: "message_deleted",
+                chatId,
+                messageId,
+                senderId: senderUid,
+                recipientUserId: recipientUid,
+              },
+              android: {
+                priority: "high",
+                ttl: "86400s",
+              },
+            },
+          }),
+        },
+      ).catch(() => null);
+      if (fcmRes && fcmRes.ok) {
+        sentCount += 1;
+      }
+    }));
+  }));
+
+  return json({ success: true, sentCount });
+}
+
+async function processIncomingCallNotifyRequest(request, env, senderUid, adminAuth) {
+  let body;
+  try {
+    body = await request.json();
+  } catch (_) {
+    return json({ error: "Invalid call notification request." }, 400);
+  }
+  const callId = typeof body?.callId === "string" ? body.callId.trim() : "";
+  const calleeUid = typeof body?.calleeUid === "string" ? body.calleeUid.trim() : "";
+  const callerNameRaw = typeof body?.callerName === "string" ? body.callerName.trim() : "";
+
+  if (!/^[A-Za-z0-9_-]{6,128}$/.test(callId) || !/^[A-Za-z0-9_-]{4,128}$/.test(calleeUid)) {
+    return json({ error: "Invalid callId or calleeUid." }, 400);
+  }
+  if (calleeUid === senderUid) {
+    return json({ error: "Cannot notify self." }, 400);
+  }
+
+  const callRecord = await adminDatabaseRequest(
+    env,
+    adminAuth.token,
+    `calls/${encodeURIComponent(callId)}`,
+  ).catch(() => null);
+
+  if (
+    !callRecord ||
+    typeof callRecord !== "object" ||
+    callRecord.callerUid !== senderUid ||
+    callRecord.calleeUid !== calleeUid
+  ) {
+    return json({ error: "Forbidden or call not found." }, 403);
+  }
+
+  const callerName = (callerNameRaw || callRecord.callerName || "InChat user").slice(0, 40);
+  const priv = await adminDatabaseRequest(
+    env,
+    adminAuth.token,
+    `privateUsers/${encodeURIComponent(calleeUid)}`,
+  ).catch(() => null);
+
+  if (!priv || typeof priv !== "object") {
+    return json({ success: true, sentCount: 0 });
+  }
+
+  const tokens = new Set();
+  if (typeof priv.fcmToken === "string" && priv.fcmToken.trim()) {
+    tokens.add(priv.fcmToken.trim());
+  }
+  if (priv.olmDeviceFcmTokens && typeof priv.olmDeviceFcmTokens === "object") {
+    for (const tok of Object.values(priv.olmDeviceFcmTokens)) {
+      if (typeof tok === "string" && tok.trim()) tokens.add(tok.trim());
+    }
+  }
+
+  let sentCount = 0;
+  await Promise.all(Array.from(tokens).map(async (token) => {
+    const fcmRes = await fetch(
+      `https://fcm.googleapis.com/v1/projects/${encodeURIComponent(adminAuth.projectId)}/messages:send`,
+      {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${adminAuth.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          message: {
+            token,
+            data: {
+              type: "incoming_call",
+              callId,
+              callerUid: senderUid,
+              callerName,
+            },
+            android: {
+              priority: "high",
+              ttl: "45s",
+            },
+          },
+        }),
+      },
+    ).catch(() => null);
+    if (fcmRes && fcmRes.ok) {
+      sentCount += 1;
+    }
+  }));
+
+  return json({ success: true, sentCount });
+}
+
+async function processUsernameLoginRequest(request, env) {
+  let raw;
+  try {
+    raw = await readRequestTextLimited(request, 4096);
+  } catch (error) {
+    if (error instanceof PayloadTooLargeError) {
+      return json({ error: "Login request is too large." }, 413);
+    }
+    return json({ error: "Invalid login request." }, 400);
+  }
+
+  let body;
+  try {
+    body = JSON.parse(raw);
+  } catch (_) {
+    return json({ error: "Invalid login request." }, 400);
+  }
+
+  const username = typeof body?.username === "string"
+    ? body.username.trim().replace(/^@/, "").toLowerCase()
+    : "";
+  const password = typeof body?.password === "string" ? body.password : "";
+
+  if (!/^[a-z0-9_.]{3,20}$/.test(username) || !password || password.length > 1024) {
+    return json({ error: "Invalid username or password." }, 401);
+  }
+
+  const sourceIp = request.headers.get("CF-Connecting-IP") || "unknown";
+  const [ipLimit, usernameLimit] = await Promise.all([
+    env.RECOVERY_IP_LIMITER
+      ? env.RECOVERY_IP_LIMITER.limit({ key: "login:" + sourceIp })
+      : Promise.resolve({ success: true }),
+    env.RECOVERY_USERNAME_LIMITER
+      ? env.RECOVERY_USERNAME_LIMITER.limit({ key: "login:" + username })
+      : Promise.resolve({ success: true }),
+  ]);
+
+  if (!ipLimit.success || !usernameLimit.success) {
+    return json({
+      error: "Too many login attempts. Please wait and try again.",
+    }, 429);
+  }
+
+  if (!env.FIREBASE_WEB_API_KEY) {
+    return json({ error: "Sign-in service is not configured." }, 503);
+  }
+
+  const adminAuth = await getFirebaseAdminToken(env);
+  const uid = await adminDatabaseRequest(
+    env,
+    adminAuth.token,
+    "usernames/" + encodeURIComponent(username),
+  );
+
+  if (typeof uid !== "string" || !uid.trim()) {
+    return json({ error: "Invalid username or password." }, 401);
+  }
+
+  const lookupRes = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(adminAuth.projectId)}/accounts:lookup`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: "Bearer " + adminAuth.token,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ localId: [uid.trim()] }),
+    },
+  );
+
+  if (!lookupRes.ok) {
+    return json({ error: "Could not sign in right now. Please try again." }, 503);
+  }
+
+  const lookupJson = await lookupRes.json();
+  const authUser = lookupJson.users && lookupJson.users[0];
+  const email = typeof authUser?.email === "string"
+    ? authUser.email.trim().toLowerCase()
+    : "";
+
+  if (!email) {
+    return json({ error: "Invalid username or password." }, 401);
+  }
+
+  if (email.endsWith("@inchat.app")) {
+    return json({ error: "Invalid username or password." }, 401);
+  }
+
+  const signInRes = await fetch(
+    "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=" +
+      encodeURIComponent(env.FIREBASE_WEB_API_KEY),
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email,
+        password,
+        returnSecureToken: false,
+      }),
+    },
+  );
+
+  if (!signInRes.ok) {
+    const errBody = await signInRes.json().catch(() => ({}));
+    const code = typeof errBody?.error?.message === "string" ? errBody.error.message : "";
+    if (code.includes("TOO_MANY_ATTEMPTS_TRY_LATER")) {
+      return json({
+        error: "Too many failed attempts. Please wait and try again.",
+      }, 429);
+    }
+    return json({ error: "Invalid username or password." }, 401);
+  }
+
+  return json({ email }, 200);
+}

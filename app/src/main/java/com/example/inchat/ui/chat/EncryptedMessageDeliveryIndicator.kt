@@ -10,16 +10,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Done
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.outlined.Schedule
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.example.inchat.crypto.EncryptedMessageDeliveryStatus
 
 /** Presentation for encrypted messages; intentionally separate from plaintext status logic. */
@@ -39,24 +37,18 @@ internal fun EncryptedMessageDeliveryIndicator(
         when (current) {
             EncryptedMessageDeliveryStatus.NOT_TRACKED -> Unit
             EncryptedMessageDeliveryStatus.WAITING ->
-                Text(
-                    text = "…",
-                    modifier = Modifier.semantics {
-                        contentDescription = "Waiting for secure delivery"
-                    },
-                    fontSize = 11.sp,
-                    color = tint,
-                    maxLines = 1
+                Icon(
+                    imageVector = Icons.Outlined.Schedule,
+                    contentDescription = "Waiting for secure delivery",
+                    modifier = Modifier.size(12.dp),
+                    tint = tint,
                 )
             EncryptedMessageDeliveryStatus.FAILED ->
-                Text(
-                    text = "!",
-                    modifier = Modifier.semantics {
-                        contentDescription = "Message not sent"
-                    },
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.error,
-                    maxLines = 1
+                Icon(
+                    imageVector = Icons.Outlined.ErrorOutline,
+                    contentDescription = "Message not sent",
+                    modifier = Modifier.size(13.dp),
+                    tint = MaterialTheme.colorScheme.error,
                 )
             EncryptedMessageDeliveryStatus.SENDING -> DeliveryPulse(tint)
             EncryptedMessageDeliveryStatus.SENT ->

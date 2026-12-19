@@ -12,6 +12,7 @@ import com.example.inchat.crypto.OlmDeliveryQueue
 import com.example.inchat.crypto.OlmRelayOrigin
 import com.example.inchat.crypto.OlmSessionRepository
 import com.example.inchat.crypto.PartitionedOlmEnvelopeTransport
+import com.example.inchat.crypto.PublicDeviceKeyBundle
 import com.example.inchat.crypto.RoomOlmDeliveryAcknowledgementRecorder
 import com.example.inchat.crypto.RoomOlmDeliveryQueueStore
 import com.example.inchat.crypto.TrustedDeviceRepository
@@ -21,6 +22,7 @@ import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Processes the exact same authenticated relay ACK records as the sender worker,
@@ -81,6 +83,17 @@ internal object EncryptedOlmForegroundAcknowledgementProcessor {
             )
         }
 
+        val passDirectory = DeviceKeyDirectoryRepository()
+        val passDeviceCache = ConcurrentHashMap<String, List<PublicDeviceKeyBundle>>()
+        val passDeviceLocks = ConcurrentHashMap<String, Mutex>()
+        suspend fun getPassDevices(uid: String): List<PublicDeviceKeyBundle> {
+            passDeviceCache[uid]?.let { return it }
+            return passDeviceLocks.getOrPut(uid) { Mutex() }.withLock {
+                passDeviceCache[uid] ?: passDirectory.getUserDevices(uid).also {
+                    passDeviceCache[uid] = it
+                }
+            }
+        }
         val result = OlmDeliveryAckProcessor(
             queue = queue,
             transport = transport,
@@ -101,6 +114,7 @@ internal object EncryptedOlmForegroundAcknowledgementProcessor {
                     trustRepository = trustRepository,
                     delivery = delivery,
                     relayOrigin = relayOrigin,
+                    readPublishedDevices = ::getPassDevices,
                 )
             },
         ).processPending()
@@ -125,6 +139,7 @@ internal object EncryptedOlmForegroundAcknowledgementProcessor {
         trustRepository: TrustedDeviceRepository,
         delivery: com.example.inchat.crypto.QueuedOlmDeviceDelivery,
         relayOrigin: OlmRelayOrigin,
+        readPublishedDevices: (suspend (String) -> List<PublicDeviceKeyBundle>)? = null,
     ) {
         // Only a first-use direct prekey receipt can unlock session reuse.
         // Group rows and cross-relay duplicates cannot establish one FIFO.
@@ -147,8 +162,9 @@ internal object EncryptedOlmForegroundAcknowledgementProcessor {
                 envelope.senderDeviceId == senderDeviceId &&
                 envelope.recipientDeviceId == delivery.recipientDeviceId
             ) {
-                val remoteDevice = DeviceKeyDirectoryRepository()
-                    .getUserDevices(delivery.recipientUserId)
+                val publishedDevices = readPublishedDevices?.invoke(delivery.recipientUserId)
+                    ?: DeviceKeyDirectoryRepository().getUserDevices(delivery.recipientUserId)
+                val remoteDevice = publishedDevices
                     .firstOrNull { it.deviceId == delivery.recipientDeviceId }
                 check(FirebaseAuth.getInstance().currentUser?.uid == ownerUserId) {
                     "Authenticated account changed while confirming a direct session"

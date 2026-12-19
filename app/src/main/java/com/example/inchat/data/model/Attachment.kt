@@ -11,7 +11,8 @@ data class Attachment(
     val fileName: String = "",
     val mimeType: String = "",
     val sizeBytes: Long = 0L,
-    val viewedAt: Long = 0L
+    val viewedAt: Long = 0L,
+    val viewOnce: Boolean = false,
 ) {
     fun attachmentType(): AttachmentType? =
         when (type.lowercase()) {

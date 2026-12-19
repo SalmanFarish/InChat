@@ -4,6 +4,7 @@ import android.content.Context
 import android.util.Log
 import com.example.inchat.crypto.CloudflareOlmEnvelopeTransport
 import com.example.inchat.crypto.DeviceIdentityRepository
+import com.example.inchat.crypto.DeviceKeyDirectoryRepository
 import com.example.inchat.crypto.isCommittedGroupDeliveryCurrent
 import com.example.inchat.crypto.FirebaseOlmEnvelopeTransport
 import com.example.inchat.crypto.MAX_OLM_DEVICE_DELIVERY_TARGETS
@@ -12,11 +13,14 @@ import com.example.inchat.crypto.OlmDeliveryQueue
 import com.example.inchat.crypto.OlmDeliveryWorkerRunResult
 import com.example.inchat.crypto.OlmDeliveryWorkerRunner
 import com.example.inchat.crypto.OlmOutgoingDeliveryTransport
+import com.example.inchat.crypto.OlmRelayOrigin
 import com.example.inchat.crypto.PartitionedOlmEnvelopeTransport
+import com.example.inchat.crypto.PublicDeviceKeyBundle
 import com.example.inchat.crypto.QueuedOlmDeviceDelivery
 import com.example.inchat.crypto.RoomOlmDeliveryQueueStore
 import com.example.inchat.crypto.TrustedDeviceRepository
 import com.example.inchat.data.local.LocalChatDatabase
+import com.example.inchat.data.model.GroupCryptoMembershipSnapshot
 import com.example.inchat.data.repository.CloudflareWorkerConfig
 import com.example.inchat.data.repository.CloudflareNotificationRepository
 import com.example.inchat.data.repository.GroupChatRepository
@@ -28,6 +32,9 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Sends one freshly committed direct message on the foreground coroutine instead
@@ -49,6 +56,20 @@ internal object EncryptedOlmForegroundDeliveryDispatcher {
     // FCM dispatch runs independently of the relay upload. A durable WorkManager wake
     // is queued first so process death cannot discard the notification attempt.
     private val immediateWakeScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private class PassScopedDeviceDirectoryReader {
+        private val directory = DeviceKeyDirectoryRepository()
+        private val cache = ConcurrentHashMap<String, List<PublicDeviceKeyBundle>>()
+        private val locks = ConcurrentHashMap<String, Mutex>()
+
+        suspend fun getDevices(uid: String): List<PublicDeviceKeyBundle> {
+            cache[uid]?.let { return it }
+            val mutex = locks.getOrPut(uid) { Mutex() }
+            return mutex.withLock {
+                cache[uid] ?: directory.getUserDevices(uid).also { cache[uid] = it }
+            }
+        }
+    }
 
     private fun dispatchImmediateWake(
         context: Context,
@@ -152,8 +173,10 @@ internal object EncryptedOlmForegroundDeliveryDispatcher {
             ),
         )
         val trustRepository = TrustedDeviceRepository(appContext)
+        val passDeviceReader = PassScopedDeviceDirectoryReader()
         val firebaseTransport = FirebaseOlmEnvelopeTransport(
             trustVerifier = trustRepository,
+            readPublishedDevices = passDeviceReader::getDevices,
             expectedAuthenticatedUserId = ownerUserId,
         )
         val cloudflareTransport = CloudflareOlmEnvelopeTransport(
@@ -234,6 +257,22 @@ internal object EncryptedOlmForegroundDeliveryDispatcher {
                     delivery = delivery,
                 )
             },
+            onDeliveryUploaded = { delivery ->
+                val relayOrigin = if (CloudflareWorkerConfig.isDirectOlmMailboxEnabled) {
+                    OlmRelayOrigin.CLOUDFLARE
+                } else {
+                    OlmRelayOrigin.FIREBASE
+                }
+                EncryptedOlmForegroundAcknowledgementProcessor.confirmAcknowledgedInitialDirectSession(
+                    context = appContext,
+                    ownerUserId = ownerUserId,
+                    senderDeviceId = senderDeviceId,
+                    trustRepository = trustRepository,
+                    delivery = delivery,
+                    relayOrigin = relayOrigin,
+                    readPublishedDevices = passDeviceReader::getDevices,
+                )
+            },
             messageIdFilter = messageId,
             processAcknowledgements = false,
             onTiming = { stage, durationMillis ->
@@ -304,8 +343,11 @@ internal object EncryptedOlmForegroundDeliveryDispatcher {
             RoomOlmDeliveryQueueStore(database, dao, database.encryptedOlmMessageDao()),
         )
         val trustRepository = TrustedDeviceRepository(appContext)
+        val passDeviceReader = PassScopedDeviceDirectoryReader()
         val firebaseTransport = FirebaseOlmEnvelopeTransport(
-            trustVerifier = trustRepository, expectedAuthenticatedUserId = ownerUserId,
+            trustVerifier = trustRepository,
+            readPublishedDevices = passDeviceReader::getDevices,
+            expectedAuthenticatedUserId = ownerUserId,
         )
         val cloudflareTransport = CloudflareOlmEnvelopeTransport(
             trustVerifier = trustRepository, expectedAuthenticatedUserId = ownerUserId,
@@ -318,6 +360,16 @@ internal object EncryptedOlmForegroundDeliveryDispatcher {
         )
         val metadataStore = database.olmGroupKeyDistributionMetadataStore()
         val groupRepository = GroupChatRepository()
+        val membershipMutex = Mutex()
+        var cachedMembership: GroupCryptoMembershipSnapshot? = null
+        suspend fun getPassMembership(): GroupCryptoMembershipSnapshot {
+            cachedMembership?.let { return it }
+            return membershipMutex.withLock {
+                cachedMembership ?: (groupRepository.getGroupCryptoMembershipSnapshot(groupId)
+                    ?: throw IllegalStateException("Current group membership snapshot is unavailable for foreground delivery"))
+                    .also { cachedMembership = it }
+            }
+        }
         val runner = OlmDeliveryWorkerRunner(
             queue = queue,
             transport = transport,
@@ -338,8 +390,7 @@ internal object EncryptedOlmForegroundDeliveryDispatcher {
                 ) {
                     false
                 } else {
-                    val membership = groupRepository.getGroupCryptoMembershipSnapshot(groupId)
-                        ?: throw IllegalStateException("Current group membership snapshot is unavailable for foreground delivery")
+                    val membership = getPassMembership()
                     val current = membership.isValid() && membership.groupId == groupId &&
                         membership.epoch == membershipEpoch && ownerUserId in membership.memberUserIds &&
                         delivery.recipientUserId in membership.memberUserIds

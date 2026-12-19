@@ -1,6 +1,8 @@
 package com.example.inchat.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.scaleIn
 import androidx.compose.foundation.BorderStroke
@@ -19,15 +21,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Clear
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -68,28 +71,33 @@ fun InChatActionDialog(
             if (dismissEnabled) onDismiss()
         }
     ) {
+        val visibilityState = remember {
+            MutableTransitionState(false).apply { targetState = true }
+        }
         AnimatedVisibility(
-            visible = true,
-            enter = fadeIn(animationSpec = InChatMotion.effects(180)) +
+            visibleState = visibilityState,
+            enter = fadeIn(animationSpec = InChatMotion.effects(160)) +
                 scaleIn(
-                    initialScale = 0.96f,
-                    animationSpec = InChatMotion.navigationSpring()
+                    initialScale = 0.90f,
+                    animationSpec = InChatMotion.dialogSpring()
                 )
         ) {
             Surface(
-                modifier = Modifier.widthIn(min = 220.dp, max = 320.dp),
-                shape = RoundedCornerShape(18.dp),
-                color = MaterialTheme.colorScheme.surface,
+                modifier = Modifier
+                    .widthIn(min = 240.dp, max = 320.dp)
+                    .animateContentSize(animationSpec = InChatMotion.sheetContentSpring()),
+                shape = RoundedCornerShape(24.dp),
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 contentColor = MaterialTheme.colorScheme.onSurface,
-                tonalElevation = 4.dp,
-                shadowElevation = 18.dp,
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
                 border = BorderStroke(
-                    width = 0.8.dp,
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.85f)
+                    width = 0.75.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f)
                 )
             ) {
                 Column(
-                    modifier = Modifier.padding(7.dp),
+                    modifier = Modifier.padding(8.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Row(
@@ -103,7 +111,11 @@ fun InChatActionDialog(
                                 imageVector = titleIcon,
                                 contentDescription = null,
                                 modifier = Modifier.size(19.dp),
-                                tint = MaterialTheme.colorScheme.error
+                                tint = if (confirmDestructive) {
+                                    MaterialTheme.colorScheme.error
+                                } else {
+                                    MaterialTheme.colorScheme.primary
+                                }
                             )
                             Spacer(Modifier.width(10.dp))
                         }
@@ -135,7 +147,7 @@ fun InChatActionDialog(
 
                     if (showCancel) {
                         ActionDialogRow(
-                            icon = Icons.Default.Clear,
+                            icon = Icons.Rounded.Close,
                             title = cancelLabel,
                             destructive = true,
                             enabled = dismissEnabled,
@@ -165,8 +177,6 @@ fun InChatActionDialog(
                         loading = isLoading,
                         onClick = onConfirm
                     )
-
-                    Spacer(Modifier.height(1.dp))
                 }
             }
         }
@@ -192,12 +202,13 @@ private fun ActionDialogRow(
         modifier = Modifier
             .fillMaxWidth()
             .height(46.dp)
+            .clip(RoundedCornerShape(14.dp))
             .clickable(enabled = enabled, onClick = onClick),
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(14.dp),
         color = if (destructive) {
-            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.34f)
+            MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.55f)
         } else {
-            MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.52f)
+            MaterialTheme.colorScheme.surfaceContainerLow
         }
     ) {
         Row(
@@ -207,9 +218,8 @@ private fun ActionDialogRow(
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (loading) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp),
-                    strokeWidth = 2.dp,
+                InChatLoadingIndicator(
+                    size = 18.dp,
                     color = foreground
                 )
             } else {
@@ -225,7 +235,11 @@ private fun ActionDialogRow(
                 text = title,
                 style = MaterialTheme.typography.titleSmall.copy(fontSize = 13.sp),
                 fontWeight = FontWeight.Medium,
-                color = foreground
+                color = if (destructive) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                }
             )
         }
     }

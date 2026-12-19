@@ -6,4 +6,10 @@
     <cache-path
         name="shareable_app_apk"
         path="shared_apk/" />
+    <cache-path
+        name="camera_snaps"
+        path="camera_snaps/" />
+    <files-path
+        name="inchat_media"
+        path="inchat_media/" />
 </paths>

@@ -10,6 +10,7 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.security.GeneralSecurityException
 import java.security.KeyStore
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -139,44 +140,56 @@ internal class EncryptedOlmMessageVault(
     }
 
     private fun getOrCreateKey(): SecretKey {
-        val keyStore = loadKeyStore()
-        if (keyStore.containsAlias(keyAlias)) {
-            return keyStore.getKey(keyAlias, null) as? SecretKey
-                ?: throw GeneralSecurityException(
-                    "Stored encrypted Olm message key is not an AES secret key",
+        CACHED_KEYS[keyAlias]?.let { return it }
+        return synchronized(KEYSTORE_LOCK) {
+            CACHED_KEYS[keyAlias]?.let { return@synchronized it }
+            val keyStore = loadKeyStore()
+            val key = if (keyStore.containsAlias(keyAlias)) {
+                keyStore.getKey(keyAlias, null) as? SecretKey
+                    ?: throw GeneralSecurityException(
+                        "Stored encrypted Olm message key is not an AES secret key",
+                    )
+            } else {
+                val generator = KeyGenerator.getInstance(
+                    KeyProperties.KEY_ALGORITHM_AES,
+                    ANDROID_KEYSTORE,
                 )
+                generator.init(
+                    KeyGenParameterSpec.Builder(
+                        keyAlias,
+                        KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+                    )
+                        .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                        .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                        .setKeySize(KEY_SIZE_BITS)
+                        .setRandomizedEncryptionRequired(true)
+                        .build(),
+                )
+                generator.generateKey()
+            }
+            CACHED_KEYS[keyAlias] = key
+            key
         }
-
-        val generator = KeyGenerator.getInstance(
-            KeyProperties.KEY_ALGORITHM_AES,
-            ANDROID_KEYSTORE,
-        )
-        generator.init(
-            KeyGenParameterSpec.Builder(
-                keyAlias,
-                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-            )
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .setKeySize(KEY_SIZE_BITS)
-                .setRandomizedEncryptionRequired(true)
-                .build(),
-        )
-        return generator.generateKey()
     }
 
     /** Never silently recreate a missing key while reading existing ciphertext. */
     private fun getExistingKey(): SecretKey {
-        val keyStore = loadKeyStore()
-        if (!keyStore.containsAlias(keyAlias)) {
-            throw GeneralSecurityException(
-                "Encrypted Olm message data exists but its Android Keystore key is missing",
-            )
+        CACHED_KEYS[keyAlias]?.let { return it }
+        return synchronized(KEYSTORE_LOCK) {
+            CACHED_KEYS[keyAlias]?.let { return@synchronized it }
+            val keyStore = loadKeyStore()
+            if (!keyStore.containsAlias(keyAlias)) {
+                throw GeneralSecurityException(
+                    "Encrypted Olm message data exists but its Android Keystore key is missing",
+                )
+            }
+            val key = keyStore.getKey(keyAlias, null) as? SecretKey
+                ?: throw GeneralSecurityException(
+                    "Stored encrypted Olm message key is not an AES secret key",
+                )
+            CACHED_KEYS[keyAlias] = key
+            key
         }
-        return keyStore.getKey(keyAlias, null) as? SecretKey
-            ?: throw GeneralSecurityException(
-                "Stored encrypted Olm message key is not an AES secret key",
-            )
     }
 
     private fun loadKeyStore(): KeyStore =
@@ -304,5 +317,6 @@ internal class EncryptedOlmMessageVault(
             "com[.]example[.]inchat[.]crypto[.]encrypted-olm-message[.][A-Za-z0-9_-]{1,64}",
         )
         private val KEYSTORE_LOCK = Any()
+        private val CACHED_KEYS = ConcurrentHashMap<String, SecretKey>()
     }
 }

@@ -30,6 +30,7 @@ internal class OlmDeliveryWorkerRunner(
     private val maxDeliveriesPerRun: Int = DEFAULT_BATCH_SIZE,
     private val recordAcknowledgement: suspend (OlmDeliveryAcknowledgement, Long) -> Unit,
     private val onDeliveryAcknowledged: suspend (QueuedOlmDeviceDelivery, OlmRelayOrigin) -> Unit = { _, _ -> },
+    private val onDeliveryUploaded: suspend (QueuedOlmDeviceDelivery) -> Unit = {},
     private val validateBeforeUpload: suspend (QueuedOlmDeviceDelivery) -> Boolean = { true },
     private val syncEncryptedDirectPreview: suspend (QueuedOlmDeviceDelivery) -> Unit = {},
     private val syncEncryptedGroupPreview: suspend (QueuedOlmDeviceDelivery) -> Unit = {},
@@ -228,6 +229,7 @@ internal class OlmDeliveryWorkerRunner(
                 retryRequired = true
                 return@repeat
             }
+            onDeliveryUploaded(delivery)
         }
 
         // Re-run once after a successful batch so a delayed recipient ack can be

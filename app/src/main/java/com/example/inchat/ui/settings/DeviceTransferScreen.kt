@@ -7,21 +7,19 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.activity.compose.BackHandler
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -52,6 +50,10 @@ import com.example.inchat.crypto.DeviceKeyDirectoryRepository
 import com.example.inchat.crypto.DevicePairingProtocol
 import com.example.inchat.crypto.FirebaseDeviceTransferTransport
 import com.example.inchat.data.worker.EncryptedOlmDeviceWorkScheduler
+import com.example.inchat.ui.components.InChatExpressiveBackButton
+import com.example.inchat.ui.components.InChatLoadingIndicator
+import com.example.inchat.ui.components.inChatOutlinedTextFieldColors
+import com.example.inchat.ui.theme.GoogleSansFlex
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -73,7 +75,7 @@ private enum class TransferMode {
     DESTINATION_DONE,
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun DeviceTransferScreen(
     uid: String,
@@ -236,12 +238,13 @@ fun DeviceTransferScreen(
                 title = {
                     Text(
                         "Transfer to a new phone",
-                        fontSize = 19.sp,
-                        fontWeight = FontWeight.Medium,
+                        fontFamily = GoogleSansFlex,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 },
                 navigationIcon = {
-                    IconButton(
+                    InChatExpressiveBackButton(
                         onClick = {
                             if (pairingSessionMustStayOpen) {
                                 error = "Keep this screen open until pairing and transfer are complete."
@@ -249,9 +252,7 @@ fun DeviceTransferScreen(
                                 onBackClick()
                             }
                         },
-                    ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
-                    }
+                    )
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background,
@@ -263,17 +264,13 @@ fun DeviceTransferScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Text(
-                "Transfer your InChat identity to a new phone.",
-                style = MaterialTheme.typography.headlineSmall,
-                color = MaterialTheme.colorScheme.onBackground,
-            )
-            Text(
-                "Both phones must be signed in to the same InChat account and connected to the internet. Keep them unlocked and nearby until the transfer is complete.",
+                "Sign in to the same account on both phones and keep them nearby until finished.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -282,20 +279,20 @@ fun DeviceTransferScreen(
                 TransferMode.CHOOSE -> {
                     ActionCard(
                         title = "This is the old phone",
-                        description = "Create a temporary code to move this phone's secure InChat identity to your new phone.",
+                        description = "Generate a pairing code to move your keys to the new phone.",
                         buttonText = "Transfer from this phone",
                         enabled = !busy,
                         onClick = { mode = TransferMode.SOURCE_START },
                     )
                     ActionCard(
                         title = "This is the new phone",
-                        description = "Enter the code from your old phone. Check that the safety codes match before you continue.",
+                        description = "Enter the pairing code from your old phone and verify the safety code.",
                         buttonText = "Receive on this phone",
                         enabled = !busy,
                         onClick = { mode = TransferMode.DESTINATION_START },
                     )
                     InfoCard(
-                        "Your old phone will keep its identity until your new phone receives it and confirms the transfer. Do not uninstall InChat or erase data from either phone during the transfer.",
+                        "Your old phone keeps its keys until the new phone confirms the transfer.",
                     )
                 }
 
@@ -346,7 +343,7 @@ fun DeviceTransferScreen(
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        if (busy) InChatLoadingIndicator(size = 18.dp, color = MaterialTheme.colorScheme.onPrimary)
                         else Text("Create pairing code")
                     }
                 }
@@ -431,7 +428,7 @@ fun DeviceTransferScreen(
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        if (busy) InChatLoadingIndicator(size = 18.dp, color = MaterialTheme.colorScheme.onPrimary)
                         else Text("Codes match · check the final code")
                     }
                     OutlinedButton(
@@ -499,7 +496,7 @@ fun DeviceTransferScreen(
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        if (busy) InChatLoadingIndicator(size = 18.dp, color = MaterialTheme.colorScheme.onPrimary)
                         else Text("Check transfer confirmation")
                     }
                 }
@@ -509,7 +506,11 @@ fun DeviceTransferScreen(
                     InfoCard(
                         "Your old device identity has been retired. Continue using InChat on the new phone. Device setup and messaging work automatically.",
                     )
-                    Button(onClick = onBackClick, modifier = Modifier.fillMaxWidth()) {
+                    Button(
+                        onClick = onBackClick,
+                        shapes = ButtonDefaults.shapes(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
                         Text("Done")
                     }
                 }
@@ -560,7 +561,7 @@ fun DeviceTransferScreen(
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        if (busy) InChatLoadingIndicator(size = 18.dp, color = MaterialTheme.colorScheme.onPrimary)
                         else {
                             Text("Verify old phone's pairing code")
                         }
@@ -627,7 +628,7 @@ fun DeviceTransferScreen(
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        if (busy) InChatLoadingIndicator(size = 18.dp, color = MaterialTheme.colorScheme.onPrimary)
                         else Text("Receive encrypted identity")
                     }
                 }
@@ -671,7 +672,7 @@ fun DeviceTransferScreen(
                         enabled = !busy,
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        if (busy) CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                        if (busy) InChatLoadingIndicator(size = 18.dp, color = MaterialTheme.colorScheme.onPrimary)
                         else Text("Publish identity and send acknowledgement")
                     }
                 }
@@ -693,7 +694,7 @@ fun DeviceTransferScreen(
                     horizontalArrangement = Arrangement.Center,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
+                    InChatLoadingIndicator(size = 18.dp)
                     Spacer(Modifier.size(10.dp))
                     Text("Securing your transfer…", style = MaterialTheme.typography.bodySmall)
                 }
@@ -708,6 +709,7 @@ fun DeviceTransferScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun ActionCard(
     title: String,
@@ -718,16 +720,26 @@ private fun ActionCard(
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
         Column(
-            modifier = Modifier.padding(16.dp),
+            modifier = Modifier.padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+            Text(
+                title,
+                style = MaterialTheme.typography.titleMedium,
+                fontFamily = GoogleSansFlex,
+                fontWeight = FontWeight.SemiBold
+            )
             Text(description, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            OutlinedButton(onClick = onClick, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onClick,
+                enabled = enabled,
+                shapes = ButtonDefaults.shapes(),
+                modifier = Modifier.fillMaxWidth()
+            ) {
                 Text(buttonText)
             }
         }
@@ -738,8 +750,8 @@ private fun ActionCard(
 private fun InfoCard(message: String) {
     Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
         Text(
             message,
@@ -752,26 +764,32 @@ private fun InfoCard(message: String) {
 
 @Composable
 private fun StepLabel(value: String) {
-    Text(value, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Medium)
+    Text(
+        value,
+        style = MaterialTheme.typography.titleMedium,
+        fontFamily = GoogleSansFlex,
+        fontWeight = FontWeight.SemiBold
+    )
 }
 
 @Composable
 private fun SasPanel(code: String) {
     Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerHigh),
     ) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Text("SAFETY CODE", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text("Safety code", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(
                 code.chunked(3).joinToString(" "),
+                fontFamily = GoogleSansFlex,
                 fontSize = 32.sp,
-                fontWeight = FontWeight.Medium,
+                fontWeight = FontWeight.SemiBold,
                 letterSpacing = 5.sp,
                 textAlign = TextAlign.Center,
             )
@@ -780,13 +798,14 @@ private fun SasPanel(code: String) {
     }
 }
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 private fun CodePanel(content: String, description: String) {
     val clipboard = LocalClipboardManager.current
     Card(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        shape = RoundedCornerShape(24.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
     ) {
         Column(
             modifier = Modifier.fillMaxWidth().padding(16.dp),
@@ -798,6 +817,7 @@ private fun CodePanel(content: String, description: String) {
             }
             OutlinedButton(
                 onClick = { clipboard.setText(AnnotatedString(content)) },
+                shapes = ButtonDefaults.shapes(),
                 modifier = Modifier.fillMaxWidth(),
             ) { Text("Copy pairing code") }
         }
@@ -811,11 +831,13 @@ private fun CodeInputField(
     label: String,
 ) {
     OutlinedTextField(
+        colors = inChatOutlinedTextFieldColors(),
         value = value,
         onValueChange = { if (it.length <= 4096) onValueChange(it) },
         modifier = Modifier.fillMaxWidth(),
         label = { Text(label) },
         minLines = 3,
         maxLines = 6,
+        shape = RoundedCornerShape(14.dp),
     )
 }

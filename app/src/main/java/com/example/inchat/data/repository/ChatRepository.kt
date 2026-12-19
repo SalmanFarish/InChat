@@ -99,6 +99,9 @@ class ChatRepository {
         private val messageVisibilityCache =
             ConcurrentHashMap<String, MessageVisibilitySnapshot>()
 
+        private val verifiedDirectChatKeys =
+            ConcurrentHashMap.newKeySet<String>()
+
     }
 
     private data class MessageVisibilitySnapshot(
@@ -166,6 +169,10 @@ class ChatRepository {
             }
 
             val chatId = getChatRoomId(currentUserId, otherUserId)
+            val verifiedKey = cacheKey(chatId, currentUserId)
+            if (verifiedKey in verifiedDirectChatKeys) {
+                return Result.success(chatId)
+            }
             val chatRef = database.getReference("chats").child(chatId)
 
             suspend fun ensureDirectChatType() {
@@ -190,23 +197,39 @@ class ChatRepository {
             val participantB =
                 if (currentUserId < otherUserId) otherUserId else currentUserId
 
-            // Verify only participant fields. A root read would download
-            // the legacy messages subtree as well.
-            val existingA = try {
-                chatRef.child("participantA").get().await().getValue(String::class.java)
-            } catch (_: Exception) {
-                null
-            }
-            val existingB = try {
-                chatRef.child("participantB").get().await().getValue(String::class.java)
-            } catch (_: Exception) {
-                null
+            // Verify participant fields concurrently instead of sequential round-trips.
+            val (existingA, existingB, existingType) = coroutineScope {
+                val aDeferred = async {
+                    try {
+                        chatRef.child("participantA").get().await().getValue(String::class.java)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                val bDeferred = async {
+                    try {
+                        chatRef.child("participantB").get().await().getValue(String::class.java)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                val typeDeferred = async {
+                    try {
+                        chatRef.child("type").get().await().getValue(String::class.java)
+                    } catch (_: Exception) {
+                        null
+                    }
+                }
+                Triple(aDeferred.await(), bDeferred.await(), typeDeferred.await())
             }
             if (existingA != null || existingB != null) {
                 if (existingA != participantA || existingB != participantB) {
                     throw IllegalStateException("The existing chat record has different participants.")
                 }
-                ensureDirectChatType()
+                if (existingType != "direct") {
+                    ensureDirectChatType()
+                }
+                verifiedDirectChatKeys.add(verifiedKey)
                 return Result.success(chatId)
             }
 
@@ -235,6 +258,7 @@ class ChatRepository {
                 ensureDirectChatType()
             }
 
+            verifiedDirectChatKeys.add(verifiedKey)
             Result.success(chatId)
         } catch (e: Exception) {
             Log.e(TAG, "Could not create or verify direct chat", e)
@@ -326,6 +350,8 @@ class ChatRepository {
                 .child(ownerUserId)
                 .child(chatId)
 
+            trySend(messageVisibilityCache[key] ?: MessageVisibilitySnapshot())
+
             val listener = object : ValueEventListener {
                 override fun onDataChange(snapshot: DataSnapshot) {
                     val hiddenIds = snapshot.child("hiddenMessageIds")
@@ -377,6 +403,11 @@ class ChatRepository {
                 .child(messageId)
                 .setValue(true)
                 .await()
+
+            withContext(Dispatchers.IO) {
+                localMessageDao.deleteMessage(ownerUserId, chatId, messageId)
+            }
+            updateCachedMessage(chatId) { if (it.id == messageId) null else it }
 
             val key = cacheKey(chatId, ownerUserId)
             val oldVisibility = messageVisibilityCache[key] ?: MessageVisibilitySnapshot()
@@ -922,6 +953,52 @@ class ChatRepository {
         }
     }
 
+    /**
+     * Reads the current user's private read cursor before the chat screen
+     * advances it. This is a read-only lookup used only to place the UI's
+     * temporary NEW divider; it does not alter delivery or receipt state.
+     */
+    suspend fun getConversationReadTimestamp(
+        currentUserId: String,
+        chatId: String
+    ): Long {
+        val firebaseUser = auth.currentUser
+        require(firebaseUser != null && firebaseUser.uid == currentUserId) {
+            "Authenticated user does not match read-state owner."
+        }
+        require(currentUserId.isNotBlank() && chatId.isNotBlank()) {
+            "Invalid read-state owner or chat."
+        }
+
+        return database.getReference("chatReadState")
+            .child(currentUserId)
+            .child(chatId)
+            .get()
+            .await()
+            .getValue(Long::class.java)
+            ?.coerceAtLeast(0L)
+            ?: 0L
+    }
+
+    suspend fun markReadReceiptImmediately(
+        currentUserId: String,
+        chatId: String,
+        sendReadReceipt: Boolean = true,
+    ) {
+        if (auth.currentUser?.uid != currentUserId ||
+            currentUserId.isBlank() || chatId.isBlank()
+        ) {
+            return
+        }
+        runCatching {
+            database.getReference("chatReadReceipts")
+                .child(chatId)
+                .child(currentUserId)
+                .setValue(if (sendReadReceipt) ServerValue.TIMESTAMP else null)
+                .await()
+        }
+    }
+
     /*
      * =========================================================
      * MARK CONVERSATION READ
@@ -961,39 +1038,39 @@ class ChatRepository {
                 )
             }
 
-            val updates =
-                mutableMapOf<String, Any?>(
-
-                    "userChats/$currentUserId/$chatId/unreadCount" to
-                            0L,
-
-                )
-
-            updates[
-                "chatReadReceipts/$chatId/$currentUserId"
-            ] =
-                if (
-                    sendReadReceipt
-                ) {
-                    ServerValue.TIMESTAMP
-                } else {
-                    null
+            // Run unread badge clear, private read cursor update, and public
+            // read receipt write concurrently so seen marks do not wait behind
+            // two sequential RTDB round-trips.
+            coroutineScope {
+                launch {
+                    runCatching {
+                        database.getReference("userChats")
+                            .child(currentUserId)
+                            .child(chatId)
+                            .child("unreadCount")
+                            .setValue(0L)
+                            .await()
+                    }.onFailure { error ->
+                        Log.w(TAG, "Could not clear direct unreadCount for $chatId", error)
+                    }
                 }
-
-            // Store read state separately from the inbox entry. A brand-new
-            // direct conversation may not have a complete userChats record yet.
-            // The Worker reads this private cursor before it increments unread.
-            database.getReference("chatReadState")
-                .child(currentUserId)
-                .child(chatId)
-                .setValue(ServerValue.TIMESTAMP)
-                .await()
-
-            database.reference
-                .updateChildren(
-                    updates
-                )
-                .await()
+                launch {
+                    database.getReference("chatReadState")
+                        .child(currentUserId)
+                        .child(chatId)
+                        .setValue(ServerValue.TIMESTAMP)
+                        .await()
+                }
+                launch {
+                    runCatching {
+                        database.getReference("chatReadReceipts")
+                            .child(chatId)
+                            .child(currentUserId)
+                            .setValue(if (sendReadReceipt) ServerValue.TIMESTAMP else null)
+                            .await()
+                    }
+                }
+            }
 
             Result.success(
                 Unit

@@ -11,14 +11,18 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.outlined.SystemUpdateAlt
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
@@ -26,6 +30,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.ui.unit.sp
+import com.example.inchat.ui.components.InChatExpressiveBackButton
+import com.example.inchat.ui.components.InChatLoadingIndicator
+import com.example.inchat.ui.theme.GoogleSansFlex
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -35,6 +43,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -54,7 +64,7 @@ private fun readInstalledVersionName(context: android.content.Context): String =
         context.packageManager.getPackageInfo(context.packageName, 0).versionName
     }.getOrNull().orEmpty().ifBlank { "Unknown" }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 fun AppUpdateScreen(
     onBackClick: () -> Unit
@@ -85,7 +95,7 @@ fun AppUpdateScreen(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                checkError = failure.message ?: "We could not check for updates. Please try again."
+                checkError = failure.message ?: "Unable to check for updates. Please try again."
             } finally {
                 isChecking = false
             }
@@ -103,13 +113,13 @@ fun AppUpdateScreen(
                         downloadProgress = percent
                     }
                 }
-                actionMessage = "The download is verified and ready to install."
+                actionMessage = "Verified and ready to install."
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
                 downloadedApk = null
                 actionMessage = failure.message
-                    ?: "We could not download this update. Please try again."
+                    ?: "Unable to download this update. Please try again."
             } finally {
                 isDownloading = false
             }
@@ -157,16 +167,13 @@ fun AppUpdateScreen(
                 title = {
                     Text(
                         text = "App updates",
-                        fontWeight = FontWeight.Medium
+                        fontFamily = GoogleSansFlex,
+                        fontSize = 20.sp,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = onBackClick) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = "Back"
-                        )
-                    }
+                    InChatExpressiveBackButton(onClick = onBackClick)
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
                     containerColor = MaterialTheme.colorScheme.background,
@@ -180,16 +187,17 @@ fun AppUpdateScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                shape = MaterialTheme.shapes.large
+                color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                shape = RoundedCornerShape(28.dp)
             ) {
                 Column(
-                    modifier = Modifier.padding(18.dp),
+                    modifier = Modifier.padding(20.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Icon(
@@ -204,12 +212,14 @@ fun AppUpdateScreen(
                     )
                     Text(
                         text = installedVersion,
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.SemiBold,
+                        style = MaterialTheme.typography.headlineSmall.copy(
+                            fontFamily = GoogleSansFlex,
+                            fontWeight = FontWeight.SemiBold,
+                        ),
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "InChat checks its public GitHub releases when you ask it to. Updates are never installed without your confirmation.",
+                        text = "Checks GitHub releases on demand.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -223,7 +233,7 @@ fun AppUpdateScreen(
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        CircularProgressIndicator()
+                        InChatLoadingIndicator(size = 36.dp)
                         Text("Checking GitHub releases…", color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
@@ -238,7 +248,7 @@ fun AppUpdateScreen(
 
                 result is AppUpdateCheckResult.NoPublicRelease -> {
                     Text(
-                        text = "No public release is available yet. Check again after an APK has been published.",
+                        text = "No release published yet.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -246,7 +256,7 @@ fun AppUpdateScreen(
 
                 result is AppUpdateCheckResult.UpToDate -> {
                     Text(
-                        text = "You are using the latest published version.",
+                        text = "Up to date.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
@@ -256,8 +266,8 @@ fun AppUpdateScreen(
                     val update = (result as AppUpdateCheckResult.Available).update
                     Surface(
                         modifier = Modifier.fillMaxWidth(),
-                        color = MaterialTheme.colorScheme.surfaceVariant,
-                        shape = MaterialTheme.shapes.large
+                        color = MaterialTheme.colorScheme.surfaceContainerLow,
+                        shape = RoundedCornerShape(24.dp)
                     ) {
                         Column(
                             modifier = Modifier.padding(18.dp),
@@ -281,7 +291,14 @@ fun AppUpdateScreen(
                                 )
                             }
                             if (isDownloading) {
-                                CircularProgressIndicator()
+                                LinearProgressIndicator(
+                                    progress = { (downloadProgress / 100f).coerceIn(0f, 1f) },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(7.dp)
+                                        .clip(CircleShape),
+                                    strokeCap = StrokeCap.Round,
+                                )
                                 Text(
                                     text = "Downloading and verifying… $downloadProgress%",
                                     style = MaterialTheme.typography.bodySmall,
@@ -290,6 +307,7 @@ fun AppUpdateScreen(
                             } else if (downloadedApk == null) {
                                 Button(
                                     onClick = { downloadUpdate(update) },
+                                    shapes = ButtonDefaults.shapes(),
                                     modifier = Modifier.fillMaxWidth()
                                 ) {
                                     Text("Download update")
@@ -303,8 +321,8 @@ fun AppUpdateScreen(
             downloadedApk?.let { apk ->
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    shape = MaterialTheme.shapes.large
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(24.dp)
                 ) {
                     Column(
                         modifier = Modifier.padding(18.dp),
@@ -317,12 +335,13 @@ fun AppUpdateScreen(
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
-                            text = "The APK checksum, app package, version and signing certificate match. Android will ask you to confirm the update.",
+                            text = "Checksum and signing certificate verified.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                         Button(
                             onClick = { installUpdate(apk) },
+                            shapes = ButtonDefaults.shapes(),
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text("Install update")
@@ -343,6 +362,7 @@ fun AppUpdateScreen(
             OutlinedButton(
                 onClick = { checkForUpdates() },
                 enabled = !isChecking && !isDownloading,
+                shapes = ButtonDefaults.shapes(),
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Text("Check again")

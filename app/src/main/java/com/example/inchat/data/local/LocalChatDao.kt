@@ -7,6 +7,11 @@ import androidx.room.Query
 import androidx.room.Transaction
 import kotlinx.coroutines.flow.Flow
 
+data class ChatLatestTimestamp(
+    val chatId: String,
+    val maxTimestamp: Long,
+)
+
 @Dao
 interface LocalChatDao {
 
@@ -51,6 +56,19 @@ interface LocalChatDao {
     suspend fun getAllPendingMessages(ownerUserId: String): List<CachedMessageEntity>
 
     @Query(
+        "SELECT * FROM cached_messages " +
+            "WHERE ownerUserId = :ownerUserId AND isPending = 0 " +
+            "ORDER BY timestamp ASC, messageId ASC"
+    )
+    suspend fun getAllSettledMessages(ownerUserId: String): List<CachedMessageEntity>
+
+    @Query(
+        "SELECT COUNT(*) FROM cached_messages " +
+            "WHERE ownerUserId = :ownerUserId AND isPending = 0"
+    )
+    suspend fun countSettledMessages(ownerUserId: String): Int
+
+    @Query(
         "SELECT messageId FROM cached_messages " +
             "WHERE ownerUserId = :ownerUserId AND chatId = :chatId AND isPending = 1"
     )
@@ -71,6 +89,17 @@ interface LocalChatDao {
     )
     suspend fun hasAnyMessages(ownerUserId: String, chatId: String): Boolean
 
+    @Query(
+        "SELECT * FROM cached_messages " +
+            "WHERE ownerUserId = :ownerUserId AND systemEvent = '' AND text LIKE '%' || :query || '%' " +
+            "ORDER BY timestamp DESC LIMIT :limit"
+    )
+    suspend fun searchMessages(
+        ownerUserId: String,
+        query: String,
+        limit: Int = 30
+    ): List<CachedMessageEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertMessages(messages: List<CachedMessageEntity>)
 
@@ -89,6 +118,18 @@ interface LocalChatDao {
     )
 
     @Query(
+        "DELETE FROM cached_messages " +
+            "WHERE ownerUserId = :ownerUserId AND chatId = :chatId " +
+            "AND systemEvent = '' AND timestamp >= :enabledAtMs AND timestamp < :cutoffMs"
+    )
+    suspend fun deleteExpiredMessages(
+        ownerUserId: String,
+        chatId: String,
+        enabledAtMs: Long,
+        cutoffMs: Long
+    ): Int
+
+    @Query(
         "UPDATE cached_messages SET text = :text, edited = 1 " +
             "WHERE ownerUserId = :ownerUserId AND chatId = :chatId " +
             "AND messageId = :messageId"
@@ -98,6 +139,44 @@ interface LocalChatDao {
         chatId: String,
         messageId: String,
         text: String
+    )
+
+    @Query(
+        "SELECT * FROM cached_messages " +
+            "WHERE ownerUserId = :ownerUserId AND chatId = :chatId " +
+            "ORDER BY timestamp DESC, messageId DESC LIMIT 1"
+    )
+    fun observeLatestMessage(
+        ownerUserId: String,
+        chatId: String
+    ): Flow<CachedMessageEntity?>
+
+    @Query(
+        "SELECT chatId, MAX(timestamp) AS maxTimestamp FROM cached_messages " +
+            "WHERE ownerUserId = :ownerUserId AND timestamp > 0 " +
+            "GROUP BY chatId"
+    )
+    fun observeLatestTimestampsByChat(ownerUserId: String): Flow<List<ChatLatestTimestamp>>
+
+    @Query(
+        "DELETE FROM cached_messages " +
+            "WHERE ownerUserId = :ownerUserId AND chatId = :chatId"
+    )
+    suspend fun clearChatMessages(
+        ownerUserId: String,
+        chatId: String
+    )
+
+    @Query(
+        "UPDATE cached_messages SET reactionsJson = :reactionsJson " +
+            "WHERE ownerUserId = :ownerUserId AND chatId = :chatId " +
+            "AND messageId = :messageId"
+    )
+    suspend fun updateMessageReactions(
+        ownerUserId: String,
+        chatId: String,
+        messageId: String,
+        reactionsJson: String
     )
 
     @Query(

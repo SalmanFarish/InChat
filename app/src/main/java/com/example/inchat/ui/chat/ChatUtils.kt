@@ -2,8 +2,11 @@ package com.example.inchat.ui.chat
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -23,8 +26,50 @@ import java.util.Locale
 import com.example.inchat.ui.theme.GoogleSansFlex
 
 @Composable
+fun NewMessagesSeparator(
+    chatTheme: ChatTheme? = null,
+) {
+    val lineColor = chatTheme?.secondaryTextColor?.copy(alpha = 0.28f)
+        ?: MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.72f)
+    val labelColor = chatTheme?.secondaryTextColor
+        ?: MaterialTheme.colorScheme.onSurfaceVariant
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 9.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(1.dp)
+                .background(lineColor)
+        )
+        Text(
+            text = "NEW",
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontFamily = GoogleSansFlex,
+                fontSize = 9.sp,
+                letterSpacing = 0.8.sp
+            ),
+            fontWeight = FontWeight.Medium,
+            color = labelColor
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(1.dp)
+                .background(lineColor)
+        )
+    }
+}
+
+@Composable
 fun DaySeparator(
-    timestamp: Long
+    timestamp: Long,
+    chatTheme: ChatTheme? = null,
 ) {
 
     if (
@@ -33,6 +78,11 @@ fun DaySeparator(
 
         return
     }
+
+    val containerColor = chatTheme?.chromeContainerColor
+        ?: MaterialTheme.colorScheme.surfaceContainerHigh
+    val labelColor = chatTheme?.secondaryTextColor
+        ?: MaterialTheme.colorScheme.onSurfaceVariant
 
     Box(
 
@@ -49,13 +99,10 @@ fun DaySeparator(
     ) {
 
         Surface(
-            modifier = Modifier.border(
-                width = 0.7.dp,
-                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.72f),
-                shape = RoundedCornerShape(14.dp)
-            ),
             shape = RoundedCornerShape(14.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant
+            color = containerColor,
+            tonalElevation = 0.dp,
+            shadowElevation = 0.dp,
         ) {
 
             Text(
@@ -66,13 +113,13 @@ fun DaySeparator(
                 modifier =
                     Modifier.padding(
                         start =
-                            11.dp,
+                            12.dp,
 
                         top =
                             5.dp,
 
                         end =
-                            11.dp,
+                            12.dp,
 
                         bottom =
                             5.dp
@@ -81,7 +128,7 @@ fun DaySeparator(
                 style =
                     MaterialTheme.typography.labelSmall.copy(
                         fontFamily = GoogleSansFlex,
-                        fontSize = 9.sp,
+                        fontSize = 10.sp,
                         letterSpacing = 0.55.sp
                     ),
 
@@ -89,7 +136,7 @@ fun DaySeparator(
                     FontWeight.Medium,
 
                 color =
-                    MaterialTheme.colorScheme.primary
+                    labelColor
             )
         }
     }
@@ -106,33 +153,21 @@ fun countDaySeparators(
         return 0
     }
 
-    var count =
-        0
+    var count = 0
+    var lastValidTimestamp = 0L
 
-    messages.forEachIndexed {
-            index,
-            message ->
-
-        if (
-            message.timestamp > 0L
-        ) {
-
-            val previous =
-                messages
-                    .getOrNull(
-                        index - 1
-                    )
-
+    messages.forEach { message ->
+        if (message.timestamp > 0L) {
             if (
-                previous == null ||
+                lastValidTimestamp <= 0L ||
                 !isSameCalendarDay(
-                    previous.timestamp,
+                    lastValidTimestamp,
                     message.timestamp
                 )
             ) {
-
                 count++
             }
+            lastValidTimestamp = message.timestamp
         }
     }
 
@@ -152,39 +187,25 @@ fun countDaySeparatorsBeforeIndex(
         return 0
     }
 
-    var count =
-        0
+    var count = 0
+    var lastValidTimestamp = 0L
+    val limit = targetIndex.coerceAtMost(messages.size)
 
-    for (
-    index in 0 until targetIndex
-    ) {
-
-        val message =
-            messages[index]
-
-        if (
-            message.timestamp <= 0L
-        ) {
-
+    for (index in 0 until limit) {
+        val message = messages[index]
+        if (message.timestamp <= 0L) {
             continue
         }
-
-        val previous =
-            messages
-                .getOrNull(
-                    index - 1
-                )
-
         if (
-            previous == null ||
+            lastValidTimestamp <= 0L ||
             !isSameCalendarDay(
-                previous.timestamp,
+                lastValidTimestamp,
                 message.timestamp
             )
         ) {
-
             count++
         }
+        lastValidTimestamp = message.timestamp
     }
 
     return count
@@ -200,10 +221,10 @@ fun getBlockedMessage(
     ) {
 
         BlockState.I_BLOCKED_THEM ->
-            "You blocked @$otherUserNickname"
+            "You blocked $otherUserNickname"
 
         BlockState.THEY_BLOCKED_ME ->
-            "@$otherUserNickname has blocked you"
+            "$otherUserNickname has blocked you"
 
         BlockState.NONE ->
             ""
@@ -382,13 +403,8 @@ fun formatLastSeen(
 
     return when {
 
-        safeDifference < 10_000L ->
-            "Last seen just now"
-
         safeDifference < minute ->
-            "Last seen " +
-                    (safeDifference / 1_000L).coerceAtLeast(1L) +
-                    " sec ago"
+            "Last seen just now"
 
         safeDifference < hour ->
             "Last seen " + (safeDifference / minute) + " min ago"

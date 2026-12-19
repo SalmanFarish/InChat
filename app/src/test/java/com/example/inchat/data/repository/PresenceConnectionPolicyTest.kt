@@ -11,7 +11,7 @@ class PresenceConnectionPolicyTest {
     fun aRecentHeartbeatMeansTheDeviceIsOnline() {
         assertTrue(
             PresenceConnectionPolicy.hasActiveConnection(
-                heartbeatTimestamps = listOf(now - 30_000L),
+                heartbeatTimestamps = listOf(now - 10_000L),
                 nowMillis = now
             )
         )

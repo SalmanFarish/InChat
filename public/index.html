@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="google-site-verification" content="_bLrtKJ481itbht0hB_oDigwzmJXJOD9IYxZgTMQXNA" />
+  <title>InChat — Private Encrypted Messaging</title>
+  <style>
+    :root {
+      --bg: #f4f4f6;
+      --card: #ffffff;
+      --text: #16161a;
+      --muted: #5a5a66;
+      --border: #e2e2e8;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f0f12;
+        --card: #18181d;
+        --text: #f5f5f7;
+        --muted: #a4a4b2;
+        --border: #2a2a33;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+      padding: 32px 20px;
+    }
+    .wrap {
+      max-width: 720px;
+      margin: 24px auto;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 24px;
+      padding: 36px 28px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      margin-bottom: 20px;
+    }
+    .logo-box {
+      width: 64px;
+      height: 64px;
+      border-radius: 18px;
+      background: #e4e4e8;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    h1 {
+      margin: 0;
+      font-size: 2rem;
+      letter-spacing: -0.02em;
+    }
+    .subtitle {
+      margin: 4px 0 0;
+      color: var(--muted);
+      font-size: 1rem;
+    }
+    h2 {
+      margin-top: 28px;
+      margin-bottom: 10px;
+      font-size: 1.15rem;
+    }
+    p, li {
+      color: var(--muted);
+      font-size: 0.98rem;
+    }
+    ul {
+      padding-left: 20px;
+      margin: 8px 0 0;
+    }
+    .footer {
+      margin-top: 32px;
+      padding-top: 20px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+      justify-content: space-between;
+      font-size: 0.92rem;
+      color: var(--muted);
+    }
+    a {
+      color: var(--text);
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <div class="brand">
+      <div class="logo-box" aria-hidden="true">
+        <svg width="48" height="48" viewBox="0 0 108 108" xmlns="http://www.w3.org/2000/svg">
+          <path fill="#1A1A1E" fill-rule="evenodd" d="M35.60,53.85 Q33.91,54.45 33.76,52.66 L33.14,44.77 Q33.00,42.98 34.07,41.53 L40.57,32.78 Q41.65,31.34 43.44,31.18 L54.31,30.22 Q56.10,30.07 57.41,31.30 L63.33,36.85 Q64.64,38.08 66.42,38.36 L77.24,40.07 Q79.02,40.35 77.55,41.39 L68.44,47.84 Q66.97,48.88 67.14,50.67 L68.32,63.53 Q68.49,65.32 67.11,66.48 L56.63,75.35 Q55.25,76.52 53.58,75.85 L51.10,74.87 Q49.43,74.21 49.99,72.50 L54.73,58.07 Q55.30,56.36 53.62,55.70 L44.27,52.03 Q42.59,51.37 40.90,51.97 Z M50.58,42.53 m-10.40,0 a10.40,10.40 0 1,0 20.80,0 a10.40,10.40 0 1,0 -20.80,0 M51.37,42.43 m-4.80,0 a4.80,4.80 0 1,0 9.60,0 a4.80,4.80 0 1,0 -9.60,0 M31.42,70.84 Q29.84,70.57 30.28,69.03 L33.27,58.53 Q33.71,56.99 35.20,56.41 L40.88,54.20 Q42.37,53.61 43.85,54.22 L51.49,57.35 Q52.97,57.95 52.39,59.44 L47.41,72.03 Q46.83,73.52 45.25,73.25 Z M29.99,76.73 Q29.02,76.21 29.87,75.51 L34.57,71.59 Q35.42,70.89 36.38,71.43 L42.57,74.90 Q43.53,75.44 42.51,75.84 L35.43,78.67 Q34.41,79.07 33.44,78.56 Z" />
+        </svg>
+      </div>
+      <div>
+        <h1>InChat</h1>
+        <p class="subtitle">Private, end-to-end encrypted messaging for Android</p>
+      </div>
+    </div>
+
+    <p>
+      <strong>InChat</strong> is a mobile messaging application built for private one-to-one conversations,
+      voice calls, and media sharing with end-to-end encryption.
+    </p>
+
+    <h2>Why InChat uses Google Sign-In &amp; Google Drive</h2>
+    <ul>
+      <li><strong>Account Sign-In:</strong> Lets you create and access your InChat account securely using Google Sign-In.</li>
+      <li><strong>Optional Encrypted Chat Backups:</strong> If you enable backups in Settings, InChat stores an encrypted backup file in your personal Google Drive so you can restore your chat history on a new device. InChat cannot read your unencrypted messages or access unrelated files in your Drive.</li>
+    </ul>
+
+    <div class="footer">
+      <span>Contact: <a href="mailto:s91670002@gmail.com">s91670002@gmail.com</a></span>
+      <a href="/privacy.html">Privacy Policy</a>
+    </div>
+  </main>
+</body>
+</html>

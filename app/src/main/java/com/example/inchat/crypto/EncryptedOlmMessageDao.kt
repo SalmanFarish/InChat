@@ -34,6 +34,15 @@ interface EncryptedOlmMessageDao {
     @Query("SELECT EXISTS(SELECT 1 FROM encrypted_olm_messages)")
     suspend fun hasStoredMessages(): Boolean
 
+    @Query(
+        "SELECT EXISTS(SELECT 1 FROM encrypted_olm_messages " +
+            "WHERE ownerUserId = :ownerUserId AND conversationId = :conversationId LIMIT 1)"
+    )
+    suspend fun hasAnyMessages(
+        ownerUserId: String,
+        conversationId: String,
+    ): Boolean
+
     /** Durable local notification outbox; message bodies remain encrypted at rest. */
     @Query("SELECT * FROM encrypted_olm_messages WHERE ownerUserId = :ownerUserId AND notificationPending = 1 ORDER BY sentAtMillis ASC, messageId ASC LIMIT :limit")
     suspend fun getPendingNotificationMessages(ownerUserId: String, limit: Int): List<EncryptedOlmMessageEntity>
@@ -68,6 +77,18 @@ interface EncryptedOlmMessageDao {
 
     @Query(
         "DELETE FROM encrypted_olm_messages " +
+            "WHERE ownerUserId = :ownerUserId AND conversationId = :conversationId " +
+            "AND sentAtMillis >= :enabledAtMs AND sentAtMillis < :cutoffMs"
+    )
+    suspend fun deleteExpiredMessages(
+        ownerUserId: String,
+        conversationId: String,
+        enabledAtMs: Long,
+        cutoffMs: Long,
+    ): Int
+
+    @Query(
+        "DELETE FROM encrypted_olm_messages " +
             "WHERE ownerUserId = :ownerUserId AND conversationId = :conversationId"
     )
     suspend fun deleteConversationForOwner(
@@ -84,4 +105,24 @@ interface EncryptedOlmMessageDao {
         ownerUserId: String,
         conversationId: String,
     ): Flow<List<EncryptedOlmMessageEntity>>
+
+    @Query(
+        "SELECT * FROM encrypted_olm_messages " +
+            "WHERE ownerUserId = :ownerUserId AND conversationId = :conversationId " +
+            "ORDER BY sentAtMillis DESC, messageId DESC LIMIT 1"
+    )
+    fun observeLatestMessage(
+        ownerUserId: String,
+        conversationId: String,
+    ): Flow<EncryptedOlmMessageEntity?>
+
+    @Query(
+        "SELECT * FROM encrypted_olm_messages " +
+            "WHERE ownerUserId = :ownerUserId " +
+            "ORDER BY sentAtMillis DESC, messageId DESC LIMIT :limit"
+    )
+    suspend fun getRecentMessagesForOwner(
+        ownerUserId: String,
+        limit: Int = 250,
+    ): List<EncryptedOlmMessageEntity>
 }

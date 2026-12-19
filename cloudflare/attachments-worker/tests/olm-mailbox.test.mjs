@@ -534,12 +534,11 @@ test("acknowledged deliveries keep expiry scheduled and can restore a lost sende
 
     fakeNow += RETENTION + 1;
     await recipient.object.alarm();
-    const expired = recipient.object.sql.exec(
+    const cleaned = recipient.object.sql.exec(
       "SELECT status,envelope FROM deliveries WHERE delivery_id = ?",
       deliveryId,
-    ).toArray()[0];
-    assert.equal(expired.status, "expired");
-    assert.equal(expired.envelope, null);
+    ).toArray();
+    assert.equal(cleaned.length, 0);
   } finally {
     Date.now = originalNow;
   }

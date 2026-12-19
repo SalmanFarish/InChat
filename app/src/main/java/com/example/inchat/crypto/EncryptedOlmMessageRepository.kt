@@ -28,11 +28,39 @@ internal class EncryptedOlmMessageRepository(
         return dao.observeMessages(ownerUserId, conversationId)
             .map { encryptedRows ->
                 requireAuthenticatedOwner(ownerUserId)
-                val decrypted = encryptedRows.map(vault::decrypt)
+                val decrypted = encryptedRows.map(::decryptCached)
                 requireAuthenticatedOwner(ownerUserId)
                 decrypted
             }
             .flowOn(ioDispatcher)
+    }
+
+    fun observeLatestMessage(
+        ownerUserId: String,
+        conversationId: String,
+    ): Flow<DecryptedOlmMessage?> {
+        validateScope(ownerUserId, conversationId)
+        return dao.observeLatestMessage(ownerUserId, conversationId)
+            .map { encryptedRow ->
+                requireAuthenticatedOwner(ownerUserId)
+                val decrypted = encryptedRow?.let(::decryptCached)
+                requireAuthenticatedOwner(ownerUserId)
+                decrypted
+            }
+            .flowOn(ioDispatcher)
+    }
+
+    private fun decryptCached(row: EncryptedOlmMessageEntity): DecryptedOlmMessage {
+        val cacheKey = "${row.ownerUserId}:${row.conversationId}:${row.messageId}:" +
+            "${row.contentEncryptionVersion}:${row.textNonceBase64}:${row.textCiphertextBase64}"
+        synchronized(DECRYPT_CACHE_LOCK) {
+            DECRYPT_CACHE[cacheKey]?.let { return it }
+        }
+        val decrypted = vault.decrypt(row)
+        synchronized(DECRYPT_CACHE_LOCK) {
+            DECRYPT_CACHE[cacheKey] = decrypted
+        }
+        return decrypted
     }
 
     suspend fun getMessage(
@@ -222,11 +250,42 @@ internal class EncryptedOlmMessageRepository(
         }
     }
 
+    suspend fun searchRecentMessages(
+        ownerUserId: String,
+        query: String,
+        limit: Int = 25,
+    ): List<DecryptedOlmMessage> {
+        require(ACCOUNT_ID_PATTERN.matches(ownerUserId)) {
+            "Encrypted message owner account ID has an invalid format"
+        }
+        val needle = query.trim()
+        if (needle.isEmpty()) return emptyList()
+        return withContext(ioDispatcher) {
+            requireAuthenticatedOwner(ownerUserId)
+            val rows = dao.getRecentMessagesForOwner(ownerUserId, limit = 250)
+            rows.asSequence()
+                .mapNotNull { row -> runCatching { decryptCached(row) }.getOrNull() }
+                .filter { msg ->
+                    val body = EncryptedMessageContentCodec.decode(msg.text).text
+                    body.contains(needle, ignoreCase = true)
+                }
+                .take(limit)
+                .toList()
+        }
+    }
+
     private companion object {
         const val MAX_CONVERSATION_ID_LENGTH = 260
+        const val DECRYPT_CACHE_LIMIT = 1000
         val ACCOUNT_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,128}")
         val MESSAGE_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,128}")
         val DEVICE_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,64}")
         val CONVERSATION_ID_PATTERN = Regex("[A-Za-z0-9_-]{3,260}")
+        val DECRYPT_CACHE_LOCK = Any()
+        val DECRYPT_CACHE = object : LinkedHashMap<String, DecryptedOlmMessage>(128, 0.75f, true) {
+            override fun removeEldestEntry(
+                eldest: MutableMap.MutableEntry<String, DecryptedOlmMessage>?,
+            ): Boolean = size > DECRYPT_CACHE_LIMIT
+        }
     }
 }

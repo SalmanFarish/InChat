@@ -20,12 +20,14 @@ import com.example.inchat.crypto.EncryptedGroupMessageRepository
 import com.example.inchat.crypto.EncryptedDirectPendingMessageRepository
 import com.example.inchat.crypto.EncryptedDirectPendingMessageRetryLock
 import com.example.inchat.crypto.OlmDirectMessageSendCoordinatorFactory
+import com.example.inchat.crypto.OlmPermanentDeliveryFailureException
 import com.example.inchat.crypto.MegolmGroupMessageSendOutcome
 import com.example.inchat.crypto.MegolmPendingGroupIntentRetryLock
 import com.example.inchat.crypto.isPendingGroupIntentRetryMembershipCurrent
 import com.example.inchat.crypto.isCommittedGroupDeliveryCurrent
 import com.example.inchat.crypto.isGroupDeliveryScopeCurrent
 import com.example.inchat.crypto.DeviceKeyDirectoryRepository
+import com.example.inchat.crypto.PublicDeviceKeyBundle
 import com.example.inchat.crypto.MegolmSessionRepository
 import com.example.inchat.crypto.MegolmGroupMessageSendCoordinatorFactory
 import com.example.inchat.crypto.OlmGroupKeyDistributionRecoveryRunner
@@ -41,14 +43,18 @@ import com.example.inchat.crypto.FirebaseOlmEnvelopeTransport
 import com.example.inchat.crypto.CloudflareOlmEnvelopeTransport
 import com.example.inchat.crypto.PartitionedOlmEnvelopeTransport
 import com.example.inchat.crypto.OlmOutgoingDeliveryTransport
+import com.example.inchat.crypto.OlmRelayOrigin
 import com.example.inchat.crypto.OlmDeliveryQueue
 import com.example.inchat.crypto.OlmDeliveryWorkerRunner
 import com.example.inchat.crypto.RoomOlmDeliveryQueueStore
 import com.example.inchat.crypto.RoomOlmDeliveryAcknowledgementRecorder
 import com.example.inchat.data.local.LocalChatDatabase
+import com.example.inchat.data.model.GroupCryptoMembershipSnapshot
 import com.google.firebase.auth.FirebaseAuth
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 /**
@@ -172,8 +178,28 @@ class EncryptedOlmDeliveryWorker(
             }
 
             val trustRepository = TrustedDeviceRepository(applicationContext)
+            val passDirectory = DeviceKeyDirectoryRepository()
+            val passDeviceCache = ConcurrentHashMap<String, List<PublicDeviceKeyBundle>>()
+            val passDeviceLocks = ConcurrentHashMap<String, Mutex>()
+            val passMembershipCache = ConcurrentHashMap<String, GroupCryptoMembershipSnapshot>()
+            val passMembershipLocks = ConcurrentHashMap<String, Mutex>()
+            suspend fun getPassGroupMembership(groupId: String): GroupCryptoMembershipSnapshot {
+                passMembershipCache[groupId]?.let { return it }
+                return passMembershipLocks.getOrPut(groupId) { Mutex() }.withLock {
+                    passMembershipCache[groupId] ?: (groupRepository.getGroupCryptoMembershipSnapshot(groupId)
+                        ?: throw IllegalStateException("Current group membership snapshot is unavailable"))
+                        .also { passMembershipCache[groupId] = it }
+                }
+            }
             val firebaseTransport = FirebaseOlmEnvelopeTransport(
                 trustVerifier = trustRepository,
+                readPublishedDevices = { uid ->
+                    passDeviceCache[uid] ?: passDeviceLocks.getOrPut(uid) { Mutex() }.withLock {
+                        passDeviceCache[uid] ?: passDirectory.getUserDevices(uid).also {
+                            passDeviceCache[uid] = it
+                        }
+                    }
+                },
                 expectedAuthenticatedUserId = ownerUserId,
             )
             val cloudflareTransport = CloudflareOlmEnvelopeTransport(
@@ -229,8 +255,7 @@ class EncryptedOlmDeliveryWorker(
                             ) {
                                 false
                             } else {
-                                val membership = groupRepository.getGroupCryptoMembershipSnapshot(groupId)
-                                    ?: throw IllegalStateException("Current group membership snapshot is unavailable")
+                                val membership = getPassGroupMembership(groupId)
                                 isGroupDeliveryScopeCurrent(delivery, ownerUserId, membership)
                             }
                         }
@@ -246,11 +271,7 @@ class EncryptedOlmDeliveryWorker(
                             ) {
                                 false
                             } else {
-                                val membership = groupRepository
-                                    .getGroupCryptoMembershipSnapshot(commit.groupId)
-                                    ?: throw IllegalStateException(
-                                        "Current group membership snapshot is unavailable",
-                                    )
+                                val membership = getPassGroupMembership(commit.groupId)
                                 isCommittedGroupDeliveryCurrent(
                                     commit = commit,
                                     delivery = delivery,
@@ -283,6 +304,30 @@ class EncryptedOlmDeliveryWorker(
                         delivery = delivery,
                         relayOrigin = relayOrigin,
                     )
+                },
+                onDeliveryUploaded = { delivery ->
+                    if (delivery.groupId == null && delivery.membershipEpoch == null) {
+                        val relayOrigin = if (CloudflareWorkerConfig.isDirectOlmMailboxEnabled) {
+                            OlmRelayOrigin.CLOUDFLARE
+                        } else {
+                            OlmRelayOrigin.FIREBASE
+                        }
+                        EncryptedOlmForegroundAcknowledgementProcessor.confirmAcknowledgedInitialDirectSession(
+                            context = applicationContext,
+                            ownerUserId = ownerUserId,
+                            senderDeviceId = senderDeviceId,
+                            trustRepository = trustRepository,
+                            delivery = delivery,
+                            relayOrigin = relayOrigin,
+                            readPublishedDevices = { uid ->
+                                passDeviceCache[uid] ?: passDeviceLocks.getOrPut(uid) { Mutex() }.withLock {
+                                    passDeviceCache[uid] ?: passDirectory.getUserDevices(uid).also {
+                                        passDeviceCache[uid] = it
+                                    }
+                                }
+                            },
+                        )
+                    }
                 },
                 syncEncryptedDirectPreview = { delivery ->
                     if (delivery.groupId == null && delivery.recipientUserId != ownerUserId) {
@@ -598,6 +643,15 @@ class EncryptedOlmDeliveryWorker(
                 committedCount++
             } catch (cancelled: CancellationException) {
                 throw cancelled
+            } catch (permanentError: OlmPermanentDeliveryFailureException) {
+                requireActiveIdentity()
+                Log.e(
+                    TAG,
+                    "Encrypted direct-message retry failed permanently (${permanentError.errorCode}) for " +
+                        intent.conversationId + "/" + intent.messageId + ".",
+                    permanentError,
+                )
+                continue
             } catch (error: Exception) {
                 // An account/device change is a hard boundary, never an item failure.
                 requireActiveIdentity()

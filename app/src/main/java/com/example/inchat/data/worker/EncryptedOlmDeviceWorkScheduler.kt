@@ -3,6 +3,7 @@ package com.example.inchat.data.worker
 import android.content.Context
 import com.example.inchat.crypto.DeviceIdentityRepository
 import com.google.firebase.auth.FirebaseAuth
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Installs the sender, recipient-inbox, and per-device FCM jobs after an Olm
@@ -13,6 +14,7 @@ import com.google.firebase.auth.FirebaseAuth
 object EncryptedOlmDeviceWorkScheduler {
     private val USER_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,128}")
     private val DEVICE_ID_PATTERN = Regex("[A-Za-z0-9_-]{1,64}")
+    private val scheduledInboxAndPushScopes = ConcurrentHashMap.newKeySet<String>()
 
     /**
      * Wake the durable sender immediately after a connectivity transition.
@@ -64,6 +66,38 @@ object EncryptedOlmDeviceWorkScheduler {
         // this exact published device ID; the token is never put into Work input.
         FcmTokenRegistrationWorker.enqueue(
             context = context,
+            uid = ownerUserId,
+        )
+        scheduledInboxAndPushScopes.add("$ownerUserId:$deviceId")
+    }
+
+    /**
+     * Ensures the inbox poller and device FCM registration are scheduled at most
+     * once per process for an already-active account/device, avoiding redundant
+     * WorkManager SQLite writes on every outgoing message.
+     */
+    fun ensureInboxAndPushScheduledOnce(
+        context: Context,
+        ownerUserId: String,
+        deviceId: String,
+    ) {
+        require(USER_ID_PATTERN.matches(ownerUserId)) {
+            "Encrypted messaging owner ID has an invalid format"
+        }
+        require(DEVICE_ID_PATTERN.matches(deviceId)) {
+            "Encrypted messaging device ID has an invalid format"
+        }
+        if (!scheduledInboxAndPushScopes.add("$ownerUserId:$deviceId")) {
+            return
+        }
+        val appContext = context.applicationContext
+        EncryptedOlmInboxWorker.schedule(
+            context = appContext,
+            ownerUserId = ownerUserId,
+            recipientDeviceId = deviceId,
+        )
+        FcmTokenRegistrationWorker.enqueue(
+            context = appContext,
             uid = ownerUserId,
         )
     }

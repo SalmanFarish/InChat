@@ -128,17 +128,15 @@ function makeFixture() {
 
     if (url.pathname === "/v1/olm/mailbox/acknowledge" && method === "POST") {
       assert.equal(account.uid, "recipient_uid");
-      if (deliveryState.value.status === "acked") {
-        return jsonResponse({ error: "Mailbox delivery is not acknowledgeable." }, 409);
-      }
-      deliveryState.value.status = "acknowledged";
+      const duplicate = deliveryState.value.status === "acked";
+      deliveryState.value.status = "acked";
       acknowledgements.set(deliveryState.value.deliveryId, {
         deliveryId: deliveryState.value.deliveryId,
         recipientUid: "recipient_uid",
         recipientDeviceId: "recipient-device",
         messageId: deliveryState.value.messageId,
       });
-      return jsonResponse({ acknowledged: true, duplicate: false });
+      return jsonResponse({ acknowledged: true, duplicate });
     }
 
     if (url.pathname === "/v1/olm/mailbox/acks" && method === "GET") {
