@@ -1,0 +1,17 @@
+{
+  "name": "inchat-attachments-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "deploy": "npm run predeploy && wrangler deploy",
+    "dev": "wrangler dev",
+    "test": "node --test tests/*.test.mjs",
+    "predeploy": "node scripts/predeploy-check.mjs",
+    "smoke": "node scripts/smoke-local-worker.mjs",
+    "smoke:deployed": "node scripts/smoke-deployed-worker.mjs",
+    "smoke:deployed:mailbox": "node scripts/smoke-deployed-mailbox.mjs"
+  },
+  "devDependencies": {
+    "wrangler": "^4.171.0"
+  }
+}

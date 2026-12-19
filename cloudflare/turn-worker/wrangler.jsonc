@@ -1,0 +1,26 @@
+{
+  "name": "inchat-turn-worker",
+  "main": "src/index.js",
+  "compatibility_date": "2026-09-28",
+  "ratelimits": [
+    {
+      "name": "TURN_UID_LIMITER",
+      "namespace_id": "27112032",
+      "simple": {
+        "limit": 15,
+        "period": 60
+      }
+    },
+    {
+      "name": "TURN_IP_LIMITER",
+      "namespace_id": "27112033",
+      "simple": {
+        "limit": 40,
+        "period": 60
+      }
+    }
+  ],
+  "vars": {
+    "FIREBASE_PROJECT_ID": "inchat-24b8b"
+  }
+}
